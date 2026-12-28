@@ -41,18 +41,10 @@ npx tauri build --no-bundle
 
 ## 检查更新与自动发版
 
-- **客户端免令牌更新**：启动后延迟静默检查 `https://git.askzhao.site/dl/personal/lite-office/latest.json`，点击状态栏版本号即可查看更新日志并一键下载校验、原地热替换重启（若安装目录不可写，则自动引导改用 NSIS 安装包更新）。
-- **服务器自动发版**：本机不编译，在 `main` 分支工作区干净时执行：
-
-```powershell
-# 预演校验
-npm run release:tag -- -Version 0.1.1 -DryRun
-
-# 同步版本号、提交、打标并推送触发 Gitea 自动编译发版
-npm run release:tag -- -Version 0.1.1
-```
-
-推送 `v*` Tag 后，Gitea Actions 将自动交叉编译 Windows 绿色单文件与 NSIS 安装包，校验 PE 版本并生成 `SHA256SUMS.txt`，同步发布 Gitea Release 与免令牌静态分发目录。
+- **客户端免令牌更新（GitHub 主源 + Gitea 过渡兜底）**：启动后延迟静默检查，优先拉 GitHub Releases 的 `https://github.com/qianxiaer/lite-office/releases/latest/download/latest.json`，同时拉 Gitea 静态分发 `https://git.askzhao.site/dl/personal/lite-office/latest.json` 兜底，取版本更高者（同版本优先 GitHub）。点击状态栏版本号即可查看更新日志并一键下载校验、原地热替换重启（若安装目录不可写，则自动引导改用 NSIS 安装包更新）。资产与 `SHA256SUMS.txt` 必须同源且 URL 精确绑定目标 Tag 与文件名，便携版与安装包都强制 SHA-256 + PE 版本校验、只升不降；下载由后端会话持有暂存路径与哈希，前端应用更新时只传会话 ID。
+- **老客户端过渡（重要）**：≤v0.1.4 的老客户端只认 Gitea 更新源。因此 v0.1.5 过渡版发版时必须**同时**发布到 GitHub Release 与 Gitea 静态分发（`latest.json` 指向 v0.1.5），老客户端才能收到并升到 v0.1.5，升完即自动切到 GitHub 主源。此后 Gitea 侧可冻结在 v0.1.5 不再更新，但**不要删除**静态分发，至少保留到老客户端基本升完；直接删 Gitea 会让未升级的老客户端永远收不到更新。
+- **GitHub 自动发版**：推送 `v*` Tag 后，`.github/workflows/release.yml` 在 `windows-latest` 上构建绿色单文件与 NSIS 安装包，精确匹配 `LiteOffice_<版本>_x64-setup.exe` 并校验两者 PE 版本，生成 `latest.json` + `SHA256SUMS.txt` 后发布 GitHub Release（资产：`lite-office.exe`、setup、`SHA256SUMS.txt`、`latest.json`）。禁止重跑旧 Tag 降级 `latest`：workflow 会拒绝发布低于现有最新 Release 的版本。`.github/workflows/ci.yml` 在 push/PR 时跑前端构建与 Rust 测试/检查。
+- **Gitea 发版（过渡期）**：`.gitea/workflows/release.yml` 保留，用于把过渡版同步到 Gitea 静态分发；本机打标脚本 `npm run release:tag -- -Version <版本>` 的推送目标需按当次发版渠道确认（GitHub / Gitea 双推过渡版时两边 Tag 都要推）。
 
 ## 常用快捷键
 
@@ -68,5 +60,5 @@ npm run release:tag -- -Version 0.1.1
 本仓库由自建 Gitea 迁移至 GitHub，仅迁移了文本文件快照：
 
 - **二进制文件待补**：`src-tauri/icons/` 下图标与 `samples/` 下示例文档（docx/xlsx）尚未迁移，补齐前 Tauri 打包会因缺图标失败（可用 `npm run gen-icons` 重新生成图标）。
-- **CI / 发版仍在 Gitea**：`.gitea/workflows` 在 GitHub 上不生效，自动发版与客户端更新源（`git.askzhao.site`）尚未切换，迁移完成前请勿停用 Gitea 侧链路。
+- **CI / 发版切换 GitHub**：`.github/workflows/{ci,release}.yml` 为 GitHub 侧流水线；客户端更新源已切 GitHub Releases 为主、Gitea 静态分发过渡兜底（见上「老客户端过渡」），Gitea 侧链路在老客户端升完前请勿停用或删除。
 - 原 git 历史保留在 Gitea 备份中。

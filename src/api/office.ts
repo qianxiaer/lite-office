@@ -522,7 +522,7 @@ export interface UpdateProgressEvent {
 }
 
 export interface DownloadedUpdateInfo {
-  staged_path: string;
+  session_id: string;
   target_version: string;
   asset_name: string;
   asset_kind: "portable_exe" | "installer";
@@ -531,10 +531,7 @@ export interface DownloadedUpdateInfo {
 }
 
 export interface ApplyUpdateRequest {
-  staged_path: string;
-  target_version: string;
-  asset_kind: "portable_exe" | "installer";
-  expected_sha256: string;
+  session_id: string;
   reopen_files: string[];
 }
 

@@ -320,7 +320,8 @@ pub struct UpdateProgressEvent {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DownloadedUpdateInfo {
-    pub staged_path: String,
+    /// 后端下载会话 ID，apply 时只回传此 ID（路径/哈希由后端会话持有）
+    pub session_id: String,
     pub target_version: String,
     pub asset_name: String,
     pub asset_kind: String,
@@ -330,10 +331,8 @@ pub struct DownloadedUpdateInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApplyUpdateRequest {
-    pub staged_path: String,
-    pub target_version: String,
-    pub asset_kind: String,
-    pub expected_sha256: String,
+    /// 后端下载会话 ID；目标版本/资产类型/暂存路径/期望哈希全部取自后端会话
+    pub session_id: String,
     #[serde(default)]
     pub reopen_files: Vec<String>,
 }

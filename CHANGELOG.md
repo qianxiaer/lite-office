@@ -1,8 +1,10 @@
 # 更新日志
 
-## 未发布
+## v0.1.5
 
 - 新增 PowerPoint 支持：`.pptx` 只读查看与打印（近似版式渲染、缩略图翻页、备注显示），`.ppt` 经本机 LibreOffice/PowerPoint/WPS 转换加载（宏禁用）；文件关联、拖放与最近文件同步接上。
+- 检查更新/发版切换到 GitHub Releases：新版以 `https://github.com/qianxiaer/lite-office/releases/latest/download/latest.json` 为主源，Gitea 静态分发保留为过渡兜底源（双源取版本更高者）。老客户端（≤v0.1.4）只认 Gitea，因此 v0.1.5 过渡版必须同时发布到 Gitea 静态分发，老客户端升到 v0.1.5 后即切 GitHub 主源；Gitea 侧此后可冻结、不要删除，至少保留到老客户端基本升完。
+- 更新安全加固：资产与 `SHA256SUMS.txt` 必须同源且 URL 精确绑定目标 Tag 与文件名；安装包与便携版一样强制 PE 版本校验且必须等于目标版本；下载改为后端会话制，应用更新时前端只传会话 ID，不再传暂存路径与哈希。
 
 ## v0.1.4
 
