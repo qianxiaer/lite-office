@@ -60,3 +60,11 @@ npm run release:tag -- -Version 0.1.1
 - `Ctrl+P`：打开打印设置
 - `Ctrl+F`：表格内查找
 - `Ctrl+Z` / `Ctrl+Y`：表格撤销 / 重做
+
+## 迁移说明（2026-12-28）
+
+本仓库由自建 Gitea 迁移至 GitHub，仅迁移了文本文件快照：
+
+- **二进制文件待补**：`src-tauri/icons/` 下图标与 `samples/` 下示例文档（docx/xlsx）尚未迁移，补齐前 Tauri 打包会因缺图标失败（可用 `npm run gen-icons` 重新生成图标）。
+- **CI / 发版仍在 Gitea**：`.gitea/workflows` 在 GitHub 上不生效，自动发版与客户端更新源（`git.askzhao.site`）尚未切换，迁移完成前请勿停用 Gitea 侧链路。
+- 原 git 历史保留在 Gitea 备份中。
