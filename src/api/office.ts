@@ -127,6 +127,50 @@ export interface AssociationSummary {
   warnings?: string[];
 }
 
+export interface PptRun {
+  text: string;
+  bold: boolean;
+  italic: boolean;
+  font_size?: number | null;
+  color?: string | null;
+}
+
+export interface PptParagraph {
+  runs: PptRun[];
+  align?: string | null;
+  level: number;
+}
+
+export interface PptShape {
+  kind: "text" | "image" | "table";
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  paragraphs: PptParagraph[];
+  image_data_uri?: string | null;
+  table_rows: string[][];
+  fill_color?: string | null;
+}
+
+export interface PptSlide {
+  shapes: PptShape[];
+  notes?: string | null;
+}
+
+export interface PptDocumentData {
+  path: string | null;
+  file_name: string;
+  source_format: "pptx" | "ppt";
+  mode: "pptx_native" | "ppt_converted";
+  notice?: string | null;
+  slide_width_emu: number;
+  slide_height_emu: number;
+  slides: PptSlide[];
+  file_modified_ms?: number | null;
+  warnings?: string[];
+}
+
 export interface MarkdownDocumentData {
   path: string | null;
   file_name: string;
@@ -184,7 +228,7 @@ export async function pickOpenFile(): Promise<string | null> {
     filters: [
       {
         name: "所有支持的文件",
-        extensions: ["xlsx", "xlsm", "xls", "csv", "docx", "doc", "md", "markdown"],
+        extensions: ["xlsx", "xlsm", "xls", "csv", "docx", "doc", "pptx", "ppt", "md", "markdown"],
       },
       {
         name: "电子表格",
@@ -193,6 +237,10 @@ export async function pickOpenFile(): Promise<string | null> {
       {
         name: "Word 文档",
         extensions: ["docx", "doc"],
+      },
+      {
+        name: "PowerPoint 演示文稿",
+        extensions: ["pptx", "ppt"],
       },
       {
         name: "Markdown 文档",
@@ -290,6 +338,10 @@ export async function createDocx(params: {
   return callInvoke<WordDocumentData>("create_docx", { req: params });
 }
 
+export async function openPpt(path: string): Promise<PptDocumentData> {
+  return callInvoke<PptDocumentData>("open_ppt", { path });
+}
+
 export async function openMarkdown(path: string): Promise<MarkdownDocumentData> {
   return callInvoke<MarkdownDocumentData>("open_markdown", { path });
 }
@@ -340,6 +392,8 @@ export async function getAssociationStatus(): Promise<AssociationSummary> {
         { ext: ".csv", label: "CSV 逗号分隔表格", registered_to_current: false, is_default: false, current_default_prog_id: "Excel.CSV" },
         { ext: ".docx", label: "Word 文档", registered_to_current: false, is_default: false, current_default_prog_id: "Word.Document.12" },
         { ext: ".doc", label: "Word 97-2003 文档", registered_to_current: false, is_default: false, current_default_prog_id: "Word.Document.8" },
+        { ext: ".pptx", label: "PowerPoint 演示文稿", registered_to_current: false, is_default: false, current_default_prog_id: "PowerPoint.Show.12" },
+        { ext: ".ppt", label: "PowerPoint 97-2003 演示文稿", registered_to_current: false, is_default: false, current_default_prog_id: "PowerPoint.Show.8" },
         { ext: ".md", label: "Markdown 文档", registered_to_current: false, is_default: false, current_default_prog_id: null },
       ],
     };

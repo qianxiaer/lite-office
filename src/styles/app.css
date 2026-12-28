@@ -314,6 +314,9 @@ button:disabled {
 .tab-type-dot.markdown {
   background: var(--accent-md);
 }
+.tab-type-dot.ppt {
+  background: var(--accent-ppt);
+}
 
 /* Main workspace */
 .workspace-main {

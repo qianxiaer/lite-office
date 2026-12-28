@@ -20,6 +20,8 @@
   .excel-sheet-tabs,
   .word-subbar,
   .md-subbar,
+  .ppt-subbar,
+  .ppt-thumbs,
   .md-toc-pane,
   .md-editor-pane,
   .modal-backdrop,
@@ -174,5 +176,27 @@
 
   .excel-print-table tr {
     page-break-inside: avoid;
+  }
+
+  /* PowerPoint print surface: one slide per page */
+  .ppt-workspace,
+  .ppt-body {
+    display: block !important;
+    height: auto !important;
+    overflow: visible !important;
+  }
+
+  .ppt-slide-print {
+    width: 100% !important;
+    box-shadow: none !important;
+    border: 0.5pt solid #d1d5db;
+    page-break-inside: avoid;
+    page-break-after: always;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  .ppt-slide-print:last-child {
+    page-break-after: auto;
   }
 }

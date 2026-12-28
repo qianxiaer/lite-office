@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { AppWindow, FolderOpen, FileCode2, FileSpreadsheet, FileText, Clock, Trash2, Upload } from "lucide-vue-next";
+import { AppWindow, FolderOpen, FileCode2, FileSpreadsheet, FileText, Presentation, Clock, Trash2, Upload } from "lucide-vue-next";
 
 export interface RecentFileItem {
   path: string;
   name: string;
-  kind: "excel" | "word" | "markdown";
+  kind: "excel" | "word" | "markdown" | "ppt";
   openedAt: number;
 }
 
@@ -115,6 +115,7 @@ function formatTime(ts: number): string {
           <li v-for="item in recentFiles" :key="item.path">
             <button class="recent-row" @click="emit('open-recent', item.path)">
               <FileSpreadsheet v-if="item.kind === 'excel'" :size="16" class="icon-excel" />
+              <Presentation v-else-if="item.kind === 'ppt'" :size="16" class="icon-ppt" />
               <FileCode2 v-else-if="item.kind === 'markdown'" :size="16" class="icon-md" />
               <FileText v-else :size="16" class="icon-word" />
               <div class="recent-meta">
@@ -372,6 +373,11 @@ function formatTime(ts: number): string {
 
 .icon-word {
   color: var(--accent-word);
+  flex-shrink: 0;
+}
+
+.icon-ppt {
+  color: var(--accent-ppt);
   flex-shrink: 0;
 }
 
