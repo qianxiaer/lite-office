@@ -45,7 +45,7 @@ fn collect_launch_files() -> Vec<String> {
         // no UNC/device paths, supported extension, existing file.
         if let Ok(path) = commands::common::validate_path_with_ext(
             &resolved,
-            &["xlsx", "xlsm", "xls", "csv", "docx", "doc", "md", "markdown"],
+            &["xlsx", "xlsm", "xls", "csv", "docx", "doc", "pptx", "ppt", "md", "markdown"],
         ) {
             if path.is_file() {
                 files.push(path.to_string_lossy().into_owned());
@@ -73,6 +73,7 @@ pub fn run() {
             commands::word::open_word,
             commands::word::patch_docx_blocks,
             commands::word::create_docx,
+            commands::ppt::open_ppt,
             commands::markdown::open_markdown,
             commands::markdown::save_markdown,
             commands::printer::list_printers,

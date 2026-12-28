@@ -29,6 +29,7 @@ import WelcomeView, { type RecentFileItem } from "./components/WelcomeView.vue";
 // so drafts, selection and scroll state survive tab switches.
 const ExcelEditor = defineAsyncComponent(() => import("./components/ExcelEditor.vue"));
 const WordWorkspace = defineAsyncComponent(() => import("./components/WordWorkspace.vue"));
+const PptWorkspace = defineAsyncComponent(() => import("./components/PptWorkspace.vue"));
 const MarkdownWorkspace = defineAsyncComponent(
   () => import("./components/MarkdownWorkspace.vue")
 );
@@ -58,6 +59,7 @@ import {
   onWindowResized,
   openDefaultAppsSettings,
   openMarkdown,
+  openPpt,
   openSpreadsheet,
   openWord,
   patchDocxBlocks,
@@ -77,6 +79,7 @@ import {
   type AssociationSummary,
   type DownloadedUpdateInfo,
   type MarkdownDocumentData,
+  type PptDocumentData,
   type PrintConfig,
   type PrinterInfo,
   type SpreadsheetData,
@@ -87,7 +90,7 @@ import {
 
 interface OfficeTab {
   id: string;
-  kind: "excel" | "word" | "markdown";
+  kind: "excel" | "word" | "markdown" | "ppt";
   title: string;
   path: string | null;
   dirty: boolean;
@@ -97,6 +100,7 @@ interface OfficeTab {
   excel?: SpreadsheetData;
   word?: WordDocumentData;
   markdown?: MarkdownDocumentData;
+  ppt?: PptDocumentData;
 }
 
 const RECENT_KEY = "liteoffice_recent_files_v1";
@@ -256,7 +260,8 @@ function loadRecent() {
           typeof (item as RecentFileItem).name === "string" &&
           ((item as RecentFileItem).kind === "excel" ||
             (item as RecentFileItem).kind === "word" ||
-            (item as RecentFileItem).kind === "markdown") &&
+            (item as RecentFileItem).kind === "markdown" ||
+            (item as RecentFileItem).kind === "ppt") &&
           detectFileKind((item as RecentFileItem).path) !== null
       )
       .slice(0, 12);
@@ -274,7 +279,7 @@ function removeRecent(path: string) {
   }
 }
 
-function recordRecent(path: string, name: string, kind: "excel" | "word" | "markdown") {
+function recordRecent(path: string, name: string, kind: "excel" | "word" | "markdown" | "ppt") {
   const list = recentFiles.value.filter((x) => x.path !== path);
   list.unshift({ path, name, kind, openedAt: Date.now() });
   recentFiles.value = list.slice(0, 12);
@@ -306,10 +311,11 @@ async function refreshPrinters(showError = false) {
   }
 }
 
-function detectFileKind(path: string): "excel" | "word" | "markdown" | null {
+function detectFileKind(path: string): "excel" | "word" | "markdown" | "ppt" | null {
   const ext = path.split(".").pop()?.toLowerCase() || "";
   if (["xlsx", "xlsm", "xls", "csv"].includes(ext)) return "excel";
   if (["docx", "doc"].includes(ext)) return "word";
+  if (["pptx", "ppt"].includes(ext)) return "ppt";
   if (["md", "markdown"].includes(ext)) return "markdown";
   return null;
 }
@@ -345,7 +351,7 @@ async function openFileByPathNow(path: string) {
 
   const kind = detectFileKind(path);
   if (!kind) {
-    toast("仅支持打开 .xlsx / .xls / .csv / .docx / .doc / .md 文件", "error");
+    toast("仅支持打开 .xlsx / .xls / .csv / .docx / .doc / .pptx / .ppt / .md 文件", "error");
     removeRecent(path);
     return;
   }
@@ -367,6 +373,22 @@ async function openFileByPathNow(path: string) {
       });
       activeTabId.value = id;
       recordRecent(path, data.file_name, "excel");
+      for (const warning of data.warnings || []) toast(warning, "info");
+    } else if (kind === "ppt") {
+      const data = await openPpt(path);
+      const id = `tab-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      tabs.value.push({
+        id,
+        kind: "ppt",
+        title: data.file_name,
+        path: data.path,
+        dirty: false,
+        version: 0,
+        stats: "",
+        ppt: data,
+      });
+      activeTabId.value = id;
+      recordRecent(path, data.file_name, "ppt");
       for (const warning of data.warnings || []) toast(warning, "info");
     } else if (kind === "markdown") {
       const data = await openMarkdown(path);
@@ -514,6 +536,10 @@ async function saveTab(tab: OfficeTab, forceSaveAs = false): Promise<boolean> {
   savingTabs.value.add(tab.id);
   savingTabs.value = new Set(savingTabs.value);
   try {
+    if (tab.kind === "ppt") {
+      toast("演示文稿为只读查看模式，暂不支持编辑保存。", "info");
+      return false;
+    }
     if (tab.kind === "excel" && tab.excel) {
       excelRefs.get(tab.id)?.finishPendingEdit();
       const needSaveAs = forceSaveAs || !tab.path || tab.excel.read_only_original;
@@ -918,6 +944,9 @@ const printRangeText = computed(() => {
   }
   if (tab.kind === "markdown") {
     return "打印内容：按排版渲染后的完整 Markdown 文档。";
+  }
+  if (tab.kind === "ppt") {
+    return `打印内容：全部 ${tab.ppt?.slides.length ?? 0} 页幻灯片，每页一张纸（近似版式）。`;
   }
   const word = wordRefs.get(tab.id);
   return word?.printUsesDraft
@@ -1488,6 +1517,12 @@ onBeforeUnmount(() => {
             @apply-patch="handleWordApplyPatch(tab, $event)"
             @notice="toast($event, 'info')"
           />
+          <PptWorkspace
+            v-else-if="tab.kind === 'ppt' && tab.ppt"
+            :data="tab.ppt"
+            @update-stats="tab.stats = $event"
+            @notice="toast($event, 'info')"
+          />
           <MarkdownWorkspace
             v-else-if="tab.kind === 'markdown' && tab.markdown"
             :ref="(el: unknown) => setMarkdownRef(tab.id, el)"
@@ -1506,7 +1541,7 @@ onBeforeUnmount(() => {
         <span v-if="activeTab" class="status-path" :title="activeTab.path || '尚未保存'">
           {{ activeTab.path || "未保存到磁盘" }}
         </span>
-        <span v-else>就绪 · 支持 .xlsx / .xls / .csv / .docx / .doc / .md</span>
+        <span v-else>就绪 · 支持 .xlsx / .xls / .csv / .docx / .doc / .pptx / .ppt / .md</span>
       </div>
       <div class="status-right">
         <span v-if="activeTab?.stats">{{ activeTab.stats }}</span>

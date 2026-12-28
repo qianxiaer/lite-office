@@ -337,3 +337,78 @@ pub struct ApplyUpdateRequest {
     #[serde(default)]
     pub reopen_files: Vec<String>,
 }
+
+/// One run of text inside a slide paragraph.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PptRun {
+    pub text: String,
+    #[serde(default)]
+    pub bold: bool,
+    #[serde(default)]
+    pub italic: bool,
+    /// Font size in points, when the run declares one.
+    #[serde(default)]
+    pub font_size: Option<f64>,
+    /// "#RRGGBB" when the run declares a solid color.
+    #[serde(default)]
+    pub color: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PptParagraph {
+    pub runs: Vec<PptRun>,
+    /// "left" | "center" | "right" | "justify"
+    #[serde(default)]
+    pub align: Option<String>,
+    #[serde(default)]
+    pub level: u32,
+}
+
+/// One positioned element on a slide. Coordinates are fractions of the
+/// slide size (0..=1) so the frontend can scale to any viewport/print page.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PptShape {
+    /// "text" | "image" | "table"
+    pub kind: String,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    #[serde(default)]
+    pub paragraphs: Vec<PptParagraph>,
+    /// data: URI for image shapes (None when skipped for size).
+    #[serde(default)]
+    pub image_data_uri: Option<String>,
+    /// Table cell texts, row-major, for kind == "table".
+    #[serde(default)]
+    pub table_rows: Vec<Vec<String>>,
+    /// Solid fill "#RRGGBB" when declared on the shape.
+    #[serde(default)]
+    pub fill_color: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PptSlide {
+    pub shapes: Vec<PptShape>,
+    /// Speaker notes plain text, when present.
+    #[serde(default)]
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PptDocumentData {
+    pub path: Option<String>,
+    pub file_name: String,
+    pub source_format: String, // "pptx" | "ppt"
+    pub mode: String,          // "pptx_native" | "ppt_converted"
+    #[serde(default)]
+    pub notice: Option<String>,
+    /// Slide size in EMU (914400 per inch); frontend uses the ratio.
+    pub slide_width_emu: i64,
+    pub slide_height_emu: i64,
+    pub slides: Vec<PptSlide>,
+    #[serde(default)]
+    pub file_modified_ms: Option<u64>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}

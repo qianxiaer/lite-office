@@ -5,7 +5,7 @@ import type { PrintConfig, PrinterInfo } from "../api/office";
 
 const props = defineProps<{
   open: boolean;
-  docKind: "excel" | "word" | "markdown";
+  docKind: "excel" | "word" | "markdown" | "ppt";
   printers: PrinterInfo[];
   loadingPrinters: boolean;
   rangeText?: string;

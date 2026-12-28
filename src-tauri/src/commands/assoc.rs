@@ -17,6 +17,8 @@ const SUPPORTED_EXTENSIONS: &[(&str, &str)] = &[
     (".csv", "CSV 逗号分隔表格"),
     (".docx", "Word 文档"),
     (".doc", "Word 97-2003 文档"),
+    (".pptx", "PowerPoint 演示文稿"),
+    (".ppt", "PowerPoint 97-2003 演示文稿"),
     (".md", "Markdown 文档"),
 ];
 
@@ -103,7 +105,7 @@ fn get_association_status_inner() -> Result<AssociationSummary, String> {
     #[cfg(target_os = "windows")]
     {
         let script = r#"
-$exts = @('.xlsx', '.xls', '.csv', '.docx', '.doc', '.md')
+$exts = @('.xlsx', '.xls', '.csv', '.docx', '.doc', '.pptx', '.ppt', '.md')
 function Get-RegString($path, $name) {
   if (-not (Test-Path $path)) { return $null }
   $props = Get-ItemProperty -Path $path -ErrorAction SilentlyContinue
