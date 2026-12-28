@@ -1,0 +1,521 @@
+export interface CellStyle {
+  bold: boolean;
+  italic: boolean;
+  align?: "left" | "center" | "right" | null;
+  font_size?: number | null;
+  color?: string | null;
+  bg_color?: string | null;
+}
+
+export interface CellEntry {
+  row: number;
+  col: number;
+  value: string;
+  formula?: string | null;
+  style?: CellStyle | null;
+}
+
+export interface MergeRange {
+  start_row: number;
+  start_col: number;
+  end_row: number;
+  end_col: number;
+}
+
+export interface SheetData {
+  name: string;
+  rows: number;
+  cols: number;
+  col_widths: number[];
+  cells: CellEntry[];
+  merges: MergeRange[];
+  total_rows: number;
+  truncated: boolean;
+  total_cols?: number;
+  truncated_cols?: boolean;
+  cells_incomplete?: boolean;
+  merges_incomplete?: boolean;
+}
+
+export interface SpreadsheetData {
+  path: string | null;
+  file_name: string;
+  format: "xlsx" | "xls" | "csv";
+  encoding?: string | null;
+  sheets: SheetData[];
+  read_only_original: boolean;
+  notice?: string | null;
+  file_modified_ms?: number | null;
+  warnings?: string[];
+  load_incomplete?: boolean;
+}
+
+export interface SaveSpreadsheetRequest {
+  target_path: string;
+  source_path: string | null;
+  format: "xlsx" | "csv";
+  encoding?: string | null;
+  sheets: SheetData[];
+  preserve_original: boolean;
+  allow_truncated?: boolean;
+  allow_multi_sheet_csv?: boolean;
+  expected_modified_ms?: number | null;
+  force_overwrite?: boolean;
+  load_incomplete?: boolean;
+}
+
+export interface SaveResult {
+  path: string;
+  file_modified_ms?: number | null;
+  warnings?: string[];
+}
+
+export interface DocxBlock {
+  id: number;
+  kind: "paragraph" | "table_cell";
+  table_index?: number | null;
+  row_index?: number | null;
+  col_index?: number | null;
+  text: string;
+  style_hint?: string | null;
+}
+
+export interface WordDocumentData {
+  path: string | null;
+  file_name: string;
+  source_format: "docx" | "doc";
+  mode: "docx_native" | "doc_converted" | "doc_fallback" | "new_doc";
+  notice?: string | null;
+  docx_base64?: string | null;
+  blocks: DocxBlock[];
+  working_docx_path?: string | null;
+  file_modified_ms?: number | null;
+  warnings?: string[];
+}
+
+export interface PatchBlockUpdate {
+  id: number;
+  text: string;
+}
+
+export interface CreateDocxBlock {
+  text: string;
+  is_heading: boolean;
+}
+
+export interface PrinterInfo {
+  name: string;
+  is_default: boolean;
+  status: string;
+  driver_name?: string | null;
+  port_name?: string | null;
+}
+
+export interface ExtensionAssociationStatus {
+  ext: string;
+  label: string;
+  registered_to_current: boolean;
+  registered_command?: string | null;
+  current_default_prog_id?: string | null;
+  is_default: boolean;
+}
+
+export interface AssociationSummary {
+  exe_path: string;
+  app_registered: boolean;
+  items: ExtensionAssociationStatus[];
+  warnings?: string[];
+}
+
+export interface MarkdownDocumentData {
+  path: string | null;
+  file_name: string;
+  content: string;
+  encoding: string;
+  line_ending: "CRLF" | "LF";
+  file_modified_ms?: number | null;
+  warnings?: string[];
+}
+
+export interface SaveMarkdownRequest {
+  target_path: string;
+  content: string;
+  encoding?: string | null;
+  line_ending?: "CRLF" | "LF" | null;
+  expected_modified_ms?: number | null;
+  force_overwrite?: boolean;
+}
+
+export interface PrintConfig {
+  paperSize: "A4" | "A5" | "A3" | "Letter";
+  orientation: "portrait" | "landscape";
+  margin: "normal" | "narrow" | "wide";
+  fitWidth: boolean;
+  showGrid: boolean;
+  showHeaders: boolean;
+}
+
+export const isTauriRuntime = (): boolean => {
+  return (
+    typeof window !== "undefined" &&
+    ("__TAURI_INTERNALS__" in window || "__TAURI__" in window)
+  );
+};
+
+async function callInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  if (!isTauriRuntime()) {
+    throw new Error("当前为浏览器预览模式，请在 LiteOffice 桌面窗口中操作本地文件。");
+  }
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<T>(cmd, args);
+}
+
+export async function getLaunchFiles(): Promise<string[]> {
+  if (!isTauriRuntime()) return [];
+  return callInvoke<string[]>("get_launch_files");
+}
+
+export async function pickOpenFile(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const selected = await open({
+    multiple: false,
+    title: "打开办公文件",
+    filters: [
+      {
+        name: "所有支持的文件",
+        extensions: ["xlsx", "xlsm", "xls", "csv", "docx", "doc", "md", "markdown"],
+      },
+      {
+        name: "电子表格",
+        extensions: ["xlsx", "xlsm", "xls", "csv"],
+      },
+      {
+        name: "Word 文档",
+        extensions: ["docx", "doc"],
+      },
+      {
+        name: "Markdown 文档",
+        extensions: ["md", "markdown"],
+      },
+    ],
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function pickSaveFile(
+  defaultName: string,
+  kind: "xlsx" | "csv" | "docx" | "md"
+): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const { save } = await import("@tauri-apps/plugin-dialog");
+  const filters =
+    kind === "docx"
+      ? [{ name: "Word 文档 (*.docx)", extensions: ["docx"] }]
+      : kind === "md"
+        ? [{ name: "Markdown 文档 (*.md)", extensions: ["md"] }]
+        : kind === "csv"
+          ? [
+              { name: "CSV 表格 (*.csv)", extensions: ["csv"] },
+              { name: "Excel 工作簿 (*.xlsx)", extensions: ["xlsx"] },
+            ]
+          : [
+              { name: "Excel 工作簿 (*.xlsx)", extensions: ["xlsx"] },
+              { name: "CSV 表格 (*.csv)", extensions: ["csv"] },
+            ];
+  return save({
+    defaultPath: defaultName,
+    title: "保存文件",
+    filters,
+  });
+}
+
+export async function openSpreadsheet(path: string): Promise<SpreadsheetData> {
+  return callInvoke<SpreadsheetData>("open_spreadsheet", { path });
+}
+
+export async function saveSpreadsheet(req: SaveSpreadsheetRequest): Promise<SaveResult> {
+  return callInvoke<SaveResult>("save_spreadsheet", { req });
+}
+
+export async function createBlankSpreadsheet(): Promise<SpreadsheetData> {
+  if (!isTauriRuntime()) {
+    return {
+      path: null,
+      file_name: "新建表格.xlsx",
+      format: "xlsx",
+      encoding: null,
+      sheets: [
+        {
+          name: "Sheet1",
+          rows: 30,
+          cols: 12,
+          col_widths: Array(12).fill(108),
+          cells: [],
+          merges: [],
+          total_rows: 0,
+          truncated: false,
+          total_cols: 0,
+          truncated_cols: false,
+        },
+      ],
+      read_only_original: false,
+      notice: null,
+    };
+  }
+  return callInvoke<SpreadsheetData>("create_spreadsheet");
+}
+
+export async function openWord(path: string): Promise<WordDocumentData> {
+  return callInvoke<WordDocumentData>("open_word", { path });
+}
+
+export async function patchDocxBlocks(params: {
+  source_docx_path: string;
+  target_path: string;
+  updates: PatchBlockUpdate[];
+  expected_modified_ms?: number | null;
+  force_overwrite?: boolean;
+}): Promise<WordDocumentData> {
+  return callInvoke<WordDocumentData>("patch_docx_blocks", { req: params });
+}
+
+export async function createDocx(params: {
+  target_path: string;
+  title?: string;
+  blocks: CreateDocxBlock[];
+  expected_modified_ms?: number | null;
+  force_overwrite?: boolean;
+}): Promise<WordDocumentData> {
+  return callInvoke<WordDocumentData>("create_docx", { req: params });
+}
+
+export async function openMarkdown(path: string): Promise<MarkdownDocumentData> {
+  return callInvoke<MarkdownDocumentData>("open_markdown", { path });
+}
+
+export async function saveMarkdown(req: SaveMarkdownRequest): Promise<SaveResult> {
+  return callInvoke<SaveResult>("save_markdown", { req });
+}
+
+export async function listPrinters(): Promise<PrinterInfo[]> {
+  if (!isTauriRuntime()) {
+    return [
+      {
+        name: "Microsoft Print to PDF",
+        is_default: true,
+        status: "就绪",
+        driver_name: "Microsoft Print To PDF",
+        port_name: "PORTPROMPT:",
+      },
+    ];
+  }
+  return callInvoke<PrinterInfo[]>("list_printers");
+}
+
+export async function subscribeFileDrop(
+  onFiles: (paths: string[]) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  const { getCurrentWebviewWindow } = await import("@tauri-apps/api/webviewWindow");
+  const appWin = getCurrentWebviewWindow();
+  const unlisten = await appWin.onDragDropEvent((event) => {
+    if (event.payload.type === "drop" && Array.isArray(event.payload.paths)) {
+      onFiles(event.payload.paths);
+    }
+  });
+  return unlisten;
+}
+
+export async function getAssociationStatus(): Promise<AssociationSummary> {
+  if (!isTauriRuntime()) {
+    return {
+      exe_path: "C:\\LiteOffice\\lite-office.exe（预览模式示例）",
+      app_registered: false,
+      items: [
+        { ext: ".xlsx", label: "Excel 工作簿", registered_to_current: false, is_default: false, current_default_prog_id: "Excel.Sheet.12" },
+        { ext: ".xls", label: "Excel 97-2003 工作簿", registered_to_current: false, is_default: false, current_default_prog_id: "Excel.Sheet.8" },
+        { ext: ".csv", label: "CSV 逗号分隔表格", registered_to_current: false, is_default: false, current_default_prog_id: "Excel.CSV" },
+        { ext: ".docx", label: "Word 文档", registered_to_current: false, is_default: false, current_default_prog_id: "Word.Document.12" },
+        { ext: ".doc", label: "Word 97-2003 文档", registered_to_current: false, is_default: false, current_default_prog_id: "Word.Document.8" },
+        { ext: ".md", label: "Markdown 文档", registered_to_current: false, is_default: false, current_default_prog_id: null },
+      ],
+    };
+  }
+  return callInvoke<AssociationSummary>("get_association_status");
+}
+
+export async function registerFileAssociations(
+  extensions?: string[]
+): Promise<AssociationSummary> {
+  return callInvoke<AssociationSummary>("register_file_associations", {
+    extensions: extensions ?? null,
+  });
+}
+
+export async function unregisterFileAssociations(
+  extensions?: string[]
+): Promise<AssociationSummary> {
+  return callInvoke<AssociationSummary>("unregister_file_associations", {
+    extensions: extensions ?? null,
+  });
+}
+
+export async function openDefaultAppsSettings(): Promise<void> {
+  return callInvoke<void>("open_default_apps_settings");
+}
+
+export async function windowMinimize(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  const { getCurrentWindow } = await import("@tauri-apps/api/window");
+  await getCurrentWindow().minimize();
+}
+
+export async function windowToggleMaximize(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  const { getCurrentWindow } = await import("@tauri-apps/api/window");
+  await getCurrentWindow().toggleMaximize();
+}
+
+export async function windowClose(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  const { getCurrentWindow } = await import("@tauri-apps/api/window");
+  await getCurrentWindow().close();
+}
+
+export async function windowIsMaximized(): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  const { getCurrentWindow } = await import("@tauri-apps/api/window");
+  return getCurrentWindow().isMaximized();
+}
+
+export async function onWindowResized(cb: () => void): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  const { getCurrentWindow } = await import("@tauri-apps/api/window");
+  return getCurrentWindow().onResized(() => cb());
+}
+
+/**
+ * Intercept OS window-close requests (titlebar X, Alt+F4, taskbar close).
+ * The handler returns true to allow closing. When it returns false the
+ * close is prevented. Returns an unlisten function.
+ */
+export async function subscribeCloseRequested(
+  handler: () => Promise<boolean>
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  const { getCurrentWindow } = await import("@tauri-apps/api/window");
+  return getCurrentWindow().onCloseRequested(async (event) => {
+    let allow = false;
+    try {
+      allow = await handler();
+    } catch {
+      allow = false; // a broken confirm flow must not lose unsaved work
+    }
+    if (!allow) event.preventDefault();
+  });
+}
+
+export async function windowDestroy(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  const { getCurrentWindow } = await import("@tauri-apps/api/window");
+  await getCurrentWindow().destroy();
+}
+
+export interface UpdateAssetInfo {
+  name: string;
+  size: number;
+  sha256?: string | null;
+  download_url: string;
+  kind: "portable_exe" | "installer";
+}
+
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string;
+  tag_name: string;
+  release_name: string;
+  notes: string;
+  published_at?: string | null;
+  html_url?: string | null;
+  has_update: boolean;
+  can_hot_swap: boolean;
+  writable_reason?: string | null;
+  preferred_asset?: UpdateAssetInfo | null;
+  fallback_installer?: UpdateAssetInfo | null;
+  sha256sums_url?: string | null;
+  is_dev_build: boolean;
+}
+
+export interface DownloadUpdateRequest {
+  target_version: string;
+  asset_name: string;
+  asset_kind: "portable_exe" | "installer";
+  download_url: string;
+  expected_sha256?: string | null;
+  sha256sums_url: string;
+  expected_size: number;
+}
+
+export interface UpdateProgressEvent {
+  stage: "fetching_sums" | "downloading" | "verifying" | "ready";
+  downloaded: number;
+  total: number;
+  percent: number;
+  speed_bps: number;
+}
+
+export interface DownloadedUpdateInfo {
+  staged_path: string;
+  target_version: string;
+  asset_name: string;
+  asset_kind: "portable_exe" | "installer";
+  sha256: string;
+  size: number;
+}
+
+export interface ApplyUpdateRequest {
+  staged_path: string;
+  target_version: string;
+  asset_kind: "portable_exe" | "installer";
+  expected_sha256: string;
+  reopen_files: string[];
+}
+
+export async function getAppVersion(): Promise<string> {
+  if (!isTauriRuntime()) return "0.1.0";
+  return callInvoke<string>("get_app_version");
+}
+
+export async function checkForUpdates(): Promise<UpdateCheckResult> {
+  return callInvoke<UpdateCheckResult>("check_for_updates");
+}
+
+export async function downloadUpdate(
+  req: DownloadUpdateRequest
+): Promise<DownloadedUpdateInfo> {
+  return callInvoke<DownloadedUpdateInfo>("download_update", { req });
+}
+
+export async function cancelUpdateDownload(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return callInvoke<void>("cancel_update_download");
+}
+
+export async function applyUpdateAndRestart(
+  req: ApplyUpdateRequest
+): Promise<void> {
+  return callInvoke<void>("apply_update_and_restart", { req });
+}
+
+export async function subscribeUpdateProgress(
+  onProgress: (ev: UpdateProgressEvent) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<UpdateProgressEvent>("update://progress", (event) => {
+    onProgress(event.payload);
+  });
+}
