@@ -1,6 +1,7 @@
-//! 免令牌 Gitea 静态分发更新引擎：
-//! - 固定只读源 https://git.askzhao.site/dl/personal/lite-office/latest.json
-//! - 严格 HTTPS / Host / 端口 / 路径前缀与每一跳重定向白名单
+//! 免令牌更新引擎（GitHub Releases 为主源，Gitea 静态分发为过渡兜底源）：
+//! - 主源 https://github.com/qianxiaer/lite-office/releases/latest/download/latest.json
+//! - 兜底源 https://git.askzhao.site/dl/personal/lite-office/latest.json（过渡期保留，取两源中版本更高者）
+//! - 严格 HTTPS / Host / 端口 / 路径与每一跳重定向白名单；资产 URL 必须绑定目标 Tag 与文件名
 //! - 严格数值 SemVer（3/4 段）只升不降
 //! - 流式下载限额 + SHA256SUMS.txt 强制校验 + Windows PE / VS_FIXEDFILEINFO 校验
 //! - Windows 同目录原子换名热替换 + --wait-pid 协作退出与残留清理
@@ -18,15 +19,56 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, State};
 
-pub const UPDATE_HOST: &str = "git.askzhao.site";
-pub const UPDATE_DL_PREFIX: &str = "/dl/personal/lite-office/";
-pub const UPDATE_HTML_PREFIX: &str = "/personal/lite-office/";
+pub const GITHUB_HOST: &str = "github.com";
+pub const GITHUB_DL_PREFIX: &str = "/qianxiaer/lite-office/releases/download/";
+pub const GITHUB_LATEST_PREFIX: &str = "/qianxiaer/lite-office/releases/latest/download/";
+pub const GITHUB_HTML_PREFIX: &str = "/qianxiaer/lite-office/releases/tag/";
+/// GitHub Release 资产下载会 302 到带签名的资产域名，仅重定向跳允许这两个主机。
+pub const GITHUB_ASSET_HOSTS: [&str; 2] = [
+    "release-assets.githubusercontent.com",
+    "objects.githubusercontent.com",
+];
 pub const UPDATE_LATEST_URL: &str =
+    "https://github.com/qianxiaer/lite-office/releases/latest/download/latest.json";
+
+pub const GITEA_HOST: &str = "git.askzhao.site";
+pub const GITEA_DL_PREFIX: &str = "/dl/personal/lite-office/";
+pub const GITEA_HTML_PREFIX: &str = "/personal/lite-office/";
+pub const GITEA_LATEST_URL: &str =
     "https://git.askzhao.site/dl/personal/lite-office/latest.json";
+
+/// 更新来源。资产与校验清单必须同源、同 Tag，禁止跨源拼接。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateSource {
+    GitHub,
+    Gitea,
+}
+
+impl UpdateSource {
+    pub fn host(self) -> &'static str {
+        match self {
+            UpdateSource::GitHub => GITHUB_HOST,
+            UpdateSource::Gitea => GITEA_HOST,
+        }
+    }
+    pub fn dl_prefix(self) -> &'static str {
+        match self {
+            UpdateSource::GitHub => GITHUB_DL_PREFIX,
+            UpdateSource::Gitea => GITEA_DL_PREFIX,
+        }
+    }
+    pub fn html_prefix(self) -> &'static str {
+        match self {
+            UpdateSource::GitHub => GITHUB_HTML_PREFIX,
+            UpdateSource::Gitea => GITEA_HTML_PREFIX,
+        }
+    }
+}
 
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024; // 1 MiB
 const MAX_SHA256SUMS_BYTES: u64 = 64 * 1024; // 64 KiB
@@ -62,11 +104,38 @@ impl Drop for StagedFileGuard {
     }
 }
 
-/// 全局下载互斥与协作取消状态。
+/// 后端下载会话：下载校验通过后由后端持有暂存路径/目标版本/摘要，
+/// 前端 apply 时只回传会话 ID，不再传路径与哈希，避免前端被篡改时替换任意文件。
+#[derive(Debug, Clone)]
+struct StagedSession {
+    id: String,
+    staged_path: PathBuf,
+    target_version: ParsedVersion,
+    asset_name: String,
+    asset_kind: String,
+    sha256: String,
+    size: u64,
+}
+
+/// 全局下载互斥、协作取消与已暂存下载会话状态。
 #[derive(Default)]
 pub struct UpdaterState {
     downloading: AtomicBool,
     cancel_flag: AtomicBool,
+    session: Mutex<Option<StagedSession>>,
+    session_counter: AtomicU64,
+}
+
+fn new_session_id(counter: u64) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut hasher = Sha256::new();
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(counter.to_le_bytes());
+    format!("{:x}", hasher.finalize())[..32].to_string()
 }
 
 struct DownloadingGuard<'a>(&'a AtomicBool);
@@ -171,19 +240,25 @@ fn percent_decode_once(input: &str) -> Result<String, String> {
     String::from_utf8(out).map_err(|_| "URL 解码后不是有效 UTF-8".to_string())
 }
 
-/// 严格 URL 白名单校验：
-/// - 仅允许 https
-/// - 主机严格等于 git.askzhao.site
-/// - 端口严格为 443（显式非 443 拒绝）
-/// - 无 userinfo（username / password）
-/// - 路径及解码后路径以 allowed_prefix 开头，无 `..`、`.`、`\`、NUL 及编码斜杠/点穿越
-pub fn validate_update_url(raw: &str, allowed_prefix: &str) -> Result<url::Url, String> {
+/// 严格 URL 白名单校验（初始请求 URL）：
+/// - 仅允许 https、443 端口、无 userinfo、无查询参数/锚点
+/// - 主机必须与来源一致（github.com 或 git.askzhao.site）
+/// - 路径及解码后路径以该来源的 allowed_prefix 开头，无 `..`、`.`、`\`、NUL 及编码斜杠/点穿越
+pub fn validate_update_url(
+    raw: &str,
+    source: UpdateSource,
+    allowed_prefix: &str,
+) -> Result<url::Url, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("更新 URL 为空".to_string());
     }
     if trimmed.bytes().any(|b| b == 0 || b == b'\\' || b < 0x20 || b == 0x7f) {
         return Err("更新 URL 包含非法字符".to_string());
+    }
+    // url 库会把 .. 规范化掉，须在解析前对原始串拦截穿越段
+    if trimmed.contains("/../") || trimmed.ends_with("/..") || trimmed.contains("/./") {
+        return Err("更新 URL 不允许路径穿越".to_string());
     }
     let parsed = url::Url::parse(trimmed).map_err(|e| format!("更新 URL 解析失败: {}", e))?;
     if parsed.scheme() != "https" {
@@ -192,7 +267,7 @@ pub fn validate_update_url(raw: &str, allowed_prefix: &str) -> Result<url::Url, 
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("更新 URL 不允许包含认证信息".to_string());
     }
-    if parsed.host_str() != Some(UPDATE_HOST) {
+    if parsed.host_str() != Some(source.host()) {
         return Err(format!("更新地址主机不在白名单内: {:?}", parsed.host_str()));
     }
     if parsed.port_or_known_default() != Some(443) {
@@ -246,6 +321,95 @@ pub fn validate_update_url(raw: &str, allowed_prefix: &str) -> Result<url::Url, 
     Ok(parsed)
 }
 
+/// 校验资产/清单 URL 精确绑定 `<prefix><tag>/<filename>`，防止拿旧 Tag 的
+/// 安装包+旧 SHA256SUMS 拼出降级包，或跨源拼接。
+pub fn validate_asset_url(
+    raw: &str,
+    source: UpdateSource,
+    tag_name: &str,
+    file_name: &str,
+) -> Result<url::Url, String> {
+    let parsed = validate_update_url(raw, source, source.dl_prefix())?;
+    let expected_path = format!("{}{}/{}", source.dl_prefix(), tag_name, file_name);
+    if parsed.path() != expected_path {
+        return Err(format!(
+            "更新资产 URL 与目标版本/文件名不绑定: {}（期望 {}）",
+            parsed.path(),
+            expected_path
+        ));
+    }
+    Ok(parsed)
+}
+
+/// 由资产 URL 反推来源（主机决定），未知主机拒绝。
+pub fn source_of_url(raw: &str) -> Result<UpdateSource, String> {
+    let parsed = url::Url::parse(raw.trim()).map_err(|e| format!("更新 URL 解析失败: {}", e))?;
+    match parsed.host_str() {
+        Some(GITHUB_HOST) => Ok(UpdateSource::GitHub),
+        Some(GITEA_HOST) => Ok(UpdateSource::Gitea),
+        other => Err(format!("更新地址主机不在白名单内: {:?}", other)),
+    }
+}
+
+/// 每一跳重定向校验：只允许 GET 下载链路上的
+/// - 同源初始白名单 URL（github.com 下载前缀 / Gitea 分发前缀，无查询参数），或
+/// - GitHub 资产域名（release-assets / objects.githubusercontent.com，https/443，
+///   允许签名查询参数，但路径无穿越、无 userinfo）。
+pub fn validate_redirect_url(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.bytes().any(|b| b == 0 || b == b'\\' || b < 0x20 || b == 0x7f) {
+        return Err("重定向 URL 包含非法字符".to_string());
+    }
+    if trimmed.contains("/../") || trimmed.ends_with("/..") || trimmed.contains("/./") {
+        return Err("重定向不允许路径穿越".to_string());
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|e| format!("重定向 URL 解析失败: {}", e))?;
+    if parsed.scheme() != "https" {
+        return Err("仅允许 HTTPS 重定向".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("重定向 URL 不允许包含认证信息".to_string());
+    }
+    if parsed.port_or_known_default() != Some(443) || parsed.port().is_some_and(|p| p != 443) {
+        return Err("重定向仅允许 443 端口".to_string());
+    }
+    match parsed.host_str() {
+        Some(GITHUB_HOST) => {
+            // latest 入口与按 Tag 下载入口都允许；validate_update_url 负责无查询/穿越校验
+            validate_update_url(trimmed, UpdateSource::GitHub, GITHUB_DL_PREFIX)
+                .or_else(|_| {
+                    validate_update_url(trimmed, UpdateSource::GitHub, GITHUB_LATEST_PREFIX)
+                })
+                .map(|_| ())
+        }
+        Some(GITEA_HOST) => {
+            validate_update_url(trimmed, UpdateSource::Gitea, GITEA_DL_PREFIX).map(|_| ())
+        }
+        Some(host) if GITHUB_ASSET_HOSTS.contains(&host) => {
+            let lower_path = parsed.path().to_ascii_lowercase();
+            for forbidden in ["%2e", "%2f", "%5c", "%00"] {
+                if lower_path.contains(forbidden) {
+                    return Err("重定向路径包含禁止的编码序列".to_string());
+                }
+            }
+            let decoded = percent_decode_once(parsed.path())?;
+            if decoded.contains('\0') || decoded.contains('\\') {
+                return Err("重定向解码后路径不合法".to_string());
+            }
+            for seg in decoded.split('/') {
+                if seg == ".." || seg == "." {
+                    return Err("重定向不允许路径穿越".to_string());
+                }
+            }
+            if parsed.fragment().is_some() {
+                return Err("重定向 URL 不允许包含锚点".to_string());
+            }
+            Ok(())
+        }
+        other => Err(format!("重定向主机不在白名单内: {:?}", other)),
+    }
+}
+
 fn build_http_client(
     total_timeout: Option<Duration>,
     read_timeout: Duration,
@@ -256,7 +420,7 @@ fn build_http_client(
             if attempt.previous().len() >= MAX_REDIRECTS {
                 return attempt.error("更新地址重定向次数过多");
             }
-            if let Err(err) = validate_update_url(attempt.url().as_str(), UPDATE_DL_PREFIX) {
+            if let Err(err) = validate_redirect_url(attempt.url().as_str()) {
                 return attempt.error(format!("已拦截不安全的重定向: {}", err));
             }
             attempt.follow()
@@ -716,21 +880,70 @@ pub fn get_app_version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
 }
 
+async fn fetch_manifest(
+    client: &reqwest::Client,
+    source: UpdateSource,
+    latest_url: &str,
+    latest_prefix: &str,
+) -> Result<(ReleaseManifest, ParsedVersion), String> {
+    let url = validate_update_url(latest_url, source, latest_prefix)?;
+    let bytes =
+        fetch_bytes_limited(client, &url, MAX_MANIFEST_BYTES, "更新清单 latest.json").await?;
+    let manifest: ReleaseManifest =
+        serde_json::from_slice(&bytes).map_err(|e| format!("解析 latest.json 失败: {}", e))?;
+    if manifest.draft || manifest.prerelease {
+        return Err("更新清单为草稿/预发布，已忽略".to_string());
+    }
+    let ver = ParsedVersion::parse_tag(&manifest.tag_name)?;
+    Ok((manifest, ver))
+}
+
 #[tauri::command]
 pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
     let current_raw = env!("CARGO_PKG_VERSION");
     let current_ver = ParsedVersion::parse_plain(current_raw)?;
-    let url = validate_update_url(UPDATE_LATEST_URL, UPDATE_DL_PREFIX)?;
     let client = build_http_client(Some(REQUEST_TIMEOUT), REQUEST_TIMEOUT, true)?;
-    let bytes = fetch_bytes_limited(&client, &url, MAX_MANIFEST_BYTES, "更新清单 latest.json").await?;
-    let manifest: ReleaseManifest =
-        serde_json::from_slice(&bytes).map_err(|e| format!("解析 latest.json 失败: {}", e))?;
 
-    let latest_ver = ParsedVersion::parse_tag(&manifest.tag_name)?;
+    // 双源过渡：GitHub Releases 为主源，Gitea 静态分发为兜底源；
+    // 两源都拉取（任一失败不影响另一源），取版本更高者，同版本优先 GitHub。
+    // 老客户端只认 Gitea，因此过渡版必须同时发到 Gitea 静态分发，老客户端才能升上来；
+    // 升到过渡版后即切到 GitHub 主源，Gitea 侧此后可冻结但不要删（见 README 过渡说明）。
+    let github = fetch_manifest(
+        &client,
+        UpdateSource::GitHub,
+        UPDATE_LATEST_URL,
+        GITHUB_LATEST_PREFIX,
+    )
+    .await;
+    let gitea = fetch_manifest(
+        &client,
+        UpdateSource::Gitea,
+        GITEA_LATEST_URL,
+        GITEA_DL_PREFIX,
+    )
+    .await;
+    let (source, manifest, latest_ver) = match (github, gitea) {
+        (Ok((gm, gv)), Ok((tm, tv))) => {
+            if tv > gv {
+                (UpdateSource::Gitea, tm, tv)
+            } else {
+                (UpdateSource::GitHub, gm, gv)
+            }
+        }
+        (Ok((gm, gv)), Err(_)) => (UpdateSource::GitHub, gm, gv),
+        (Err(_), Ok((tm, tv))) => (UpdateSource::Gitea, tm, tv),
+        (Err(ge), Err(te)) => {
+            return Err(format!(
+                "检查更新失败：GitHub 源（{}）；Gitea 兜底源（{}）",
+                ge, te
+            ))
+        }
+    };
+
     let html_url = manifest
         .html_url
         .as_deref()
-        .and_then(|u| validate_update_url(u, UPDATE_HTML_PREFIX).ok())
+        .and_then(|u| validate_update_url(u, source, source.html_prefix()).ok())
         .map(|u| u.to_string());
 
     let mut sha256sums_url: Option<String> = None;
@@ -741,9 +954,13 @@ pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
         if !is_safe_asset_name(&asset.name) {
             continue;
         }
-        let Ok(validated_url) =
-            validate_update_url(&asset.browser_download_url, UPDATE_DL_PREFIX)
-        else {
+        // 资产 URL 必须同源且精确绑定 <tag>/<文件名>，旧 Tag 资产混入直接丢弃
+        let Ok(validated_url) = validate_asset_url(
+            &asset.browser_download_url,
+            source,
+            &manifest.tag_name,
+            &asset.name,
+        ) else {
             continue;
         };
         if asset.name.eq_ignore_ascii_case("SHA256SUMS.txt") {
@@ -792,7 +1009,7 @@ pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
         Err(reason) => (false, Some(reason)),
     };
 
-    let has_update = !manifest.draft && !manifest.prerelease && latest_ver > current_ver;
+    let has_update = latest_ver > current_ver;
     let preferred_asset = if can_hot_swap && portable.is_some() {
         portable
     } else {
@@ -855,8 +1072,15 @@ pub async fn download_update(
         return Err("更新资产超过允许的大小上限".to_string());
     }
 
-    let asset_url = validate_update_url(&req.download_url, UPDATE_DL_PREFIX)?;
-    let sums_url = validate_update_url(&req.sha256sums_url, UPDATE_DL_PREFIX)?;
+    // 资产与校验清单必须同源、且 URL 精确绑定目标 Tag 与文件名，
+    // 防止前端传入旧 Tag 安装包 + 旧 SHA256SUMS 拼出降级包。
+    let source = source_of_url(&req.download_url)?;
+    if source_of_url(&req.sha256sums_url)? != source {
+        return Err("更新资产与 SHA256SUMS.txt 来源不一致，已中止下载".to_string());
+    }
+    let tag_name = format!("v{}", target_ver.canonical_string());
+    let asset_url = validate_asset_url(&req.download_url, source, &tag_name, &req.asset_name)?;
+    let sums_url = validate_asset_url(&req.sha256sums_url, source, &tag_name, "SHA256SUMS.txt")?;
 
     // 1. 拉取并解析 SHA256SUMS.txt（小文件使用总超时 20s）
     emit_progress(&app, "fetching_sums", 0, req.expected_size, 0);
@@ -1059,16 +1283,36 @@ pub async fn download_update(
         ));
     }
 
-    if req.asset_kind == "portable_exe" {
-        verify_pe_file_and_version(&staged_path, target_ver)?;
-    }
+    // 便携版与安装包都必须做 PE / VS_FIXEDFILEINFO 版本校验且等于目标版本：
+    // 只验便携版时，旧安装包 + 与之匹配的旧 SHA256SUMS 能绕过只升不降。
+    verify_pe_file_and_version(&staged_path, target_ver)?;
 
-    // 全部校验通过后才保留文件供后续重启替换
+    // 全部校验通过后才保留文件，并登记后端下载会话；前端只拿到会话 ID。
     temp_guard.disarm();
+    let counter = state.session_counter.fetch_add(1, Ordering::SeqCst);
+    let session = StagedSession {
+        id: new_session_id(counter),
+        staged_path: staged_path.clone(),
+        target_version: target_ver,
+        asset_name: req.asset_name.clone(),
+        asset_kind: req.asset_kind.clone(),
+        sha256: actual_hash.clone(),
+        size: downloaded,
+    };
+    let session_id = session.id.clone();
+    if let Ok(mut slot) = state.session.lock() {
+        if let Some(old) = slot.replace(session) {
+            if old.staged_path != staged_path {
+                let _ = fs::remove_file(&old.staged_path);
+            }
+        }
+    } else {
+        return Err("更新会话状态异常，请重试".to_string());
+    }
     emit_progress(&app, "ready", downloaded, total.max(downloaded), 0);
 
     Ok(DownloadedUpdateInfo {
-        staged_path: staged_path.to_string_lossy().into_owned(),
+        session_id,
         target_version: target_ver.canonical_string(),
         asset_name: req.asset_name,
         asset_kind: req.asset_kind,
@@ -1083,7 +1327,11 @@ pub fn cancel_update_download(state: State<'_, UpdaterState>) {
 }
 
 #[tauri::command]
-pub fn apply_update_and_restart(app: AppHandle, req: ApplyUpdateRequest) -> Result<(), String> {
+pub fn apply_update_and_restart(
+    app: AppHandle,
+    state: State<'_, UpdaterState>,
+    req: ApplyUpdateRequest,
+) -> Result<(), String> {
     if cfg!(debug_assertions) {
         return Err(
             "当前为开发调试构建（debug），已拦截原地替换重启以免覆盖调试二进制；请使用 Release 构建测试热更新。"
@@ -1091,25 +1339,48 @@ pub fn apply_update_and_restart(app: AppHandle, req: ApplyUpdateRequest) -> Resu
         );
     }
 
+    // 只认后端下载会话：路径/目标版本/类型/摘要全部取自下载时登记的会话，
+    // 前端只回传会话 ID，无法指定任意文件或伪造期望哈希。
+    let session = {
+        let slot = state
+            .session
+            .lock()
+            .map_err(|_| "更新会话状态异常，请重新下载更新".to_string())?;
+        match slot.as_ref() {
+            Some(s) if s.id == req.session_id => s.clone(),
+            _ => return Err("更新会话不存在或已失效，请重新下载更新".to_string()),
+        }
+    };
+    let clear_session = |state: &UpdaterState| {
+        if let Ok(mut slot) = state.session.lock() {
+            *slot = None;
+        }
+    };
+
     let current_ver = ParsedVersion::parse_plain(env!("CARGO_PKG_VERSION"))?;
-    let target_ver = ParsedVersion::parse_plain(&req.target_version)?;
+    let target_ver = session.target_version;
     if target_ver <= current_ver {
         return Err("禁止降级或同版本替换".to_string());
     }
-    let expected_hash = normalize_sha256(&req.expected_sha256)?;
-    let staged_path = PathBuf::from(&req.staged_path);
+    let staged_path = session.staged_path.clone();
     if !staged_path.is_file() {
+        clear_session(&state);
         return Err("更新暂存文件不存在，请重新下载更新".to_string());
     }
 
-    // 安装前强制二次校验 SHA-256
-    let (actual_hash, _) = sha256_of_file(&staged_path)?;
-    if actual_hash != expected_hash {
+    // 安装前强制二次校验 SHA-256 与 PE 版本（便携版与安装包都验）
+    let (actual_hash, actual_size) = sha256_of_file(&staged_path)?;
+    if actual_size != session.size || actual_hash != session.sha256 {
         let _ = fs::remove_file(&staged_path);
-        return Err("更新文件校验未通过（可能已被外部改动），请重新下载".to_string());
+        clear_session(&state);
+        return Err(format!(
+            "更新文件 {} 校验未通过（可能已被外部改动），请重新下载",
+            session.asset_name
+        ));
     }
+    verify_pe_file_and_version(&staged_path, target_ver)?;
 
-    if req.asset_kind == "installer" {
+    if session.asset_kind == "installer" {
         let cache_dir = installer_cache_dir()?;
         let staged_canon = staged_path
             .canonicalize()
@@ -1131,15 +1402,14 @@ pub fn apply_update_and_restart(app: AppHandle, req: ApplyUpdateRequest) -> Resu
         Command::new(&staged_canon)
             .spawn()
             .map_err(|e| format!("启动安装程序失败: {}", e))?;
+        clear_session(&state);
         app.exit(0);
         return Ok(());
     }
 
-    if req.asset_kind != "portable_exe" {
+    if session.asset_kind != "portable_exe" {
         return Err("未知的更新资产类型".to_string());
     }
-
-    verify_pe_file_and_version(&staged_path, target_ver)?;
 
     let current_exe = current_exe_path()?;
     let exe_dir = current_exe
@@ -1171,7 +1441,7 @@ pub fn apply_update_and_restart(app: AppHandle, req: ApplyUpdateRequest) -> Resu
     for raw in &req.reopen_files {
         if let Ok(p) = validate_path_with_ext(
             raw,
-            &["xlsx", "xlsm", "xls", "csv", "docx", "doc", "md", "markdown"],
+            &["xlsx", "xlsm", "xls", "csv", "docx", "doc", "pptx", "ppt", "md", "markdown"],
         ) {
             if p.is_file() {
                 cmd.arg(p);
@@ -1186,6 +1456,7 @@ pub fn apply_update_and_restart(app: AppHandle, req: ApplyUpdateRequest) -> Resu
         return Err(format!("启动新版本程序失败，已回滚旧版本: {}", e));
     }
 
+    clear_session(&state);
     app.exit(0);
     Ok(())
 }
@@ -1268,22 +1539,95 @@ mod tests {
 
     #[test]
     fn url_whitelist_allows_valid_urls() {
-        assert!(validate_update_url(UPDATE_LATEST_URL, UPDATE_DL_PREFIX).is_ok());
+        // GitHub 主源
+        assert!(validate_update_url(UPDATE_LATEST_URL, UpdateSource::GitHub, GITHUB_LATEST_PREFIX).is_ok());
+        assert!(validate_asset_url(
+            "https://github.com/qianxiaer/lite-office/releases/download/v0.2.0/lite-office.exe",
+            UpdateSource::GitHub,
+            "v0.2.0",
+            "lite-office.exe"
+        )
+        .is_ok());
         assert!(validate_update_url(
+            "https://github.com/qianxiaer/lite-office/releases/tag/v0.2.0",
+            UpdateSource::GitHub,
+            GITHUB_HTML_PREFIX
+        )
+        .is_ok());
+        // Gitea 过渡兜底源
+        assert!(validate_update_url(GITEA_LATEST_URL, UpdateSource::Gitea, GITEA_DL_PREFIX).is_ok());
+        assert!(validate_asset_url(
             "https://git.askzhao.site/dl/personal/lite-office/v0.2.0/lite-office.exe",
-            UPDATE_DL_PREFIX
+            UpdateSource::Gitea,
+            "v0.2.0",
+            "lite-office.exe"
         )
         .is_ok());
         assert!(validate_update_url(
             "https://git.askzhao.site:443/dl/personal/lite-office/v0.2.0/SHA256SUMS.txt",
-            UPDATE_DL_PREFIX
+            UpdateSource::Gitea,
+            GITEA_DL_PREFIX
         )
         .is_ok());
         assert!(validate_update_url(
             "https://git.askzhao.site/personal/lite-office/releases/tag/v0.2.0",
-            UPDATE_HTML_PREFIX
+            UpdateSource::Gitea,
+            GITEA_HTML_PREFIX
         )
         .is_ok());
+    }
+
+    #[test]
+    fn asset_url_must_bind_tag_and_filename() {
+        // 旧 Tag 安装包冒充新版本、跨源、文件名不符都拒绝
+        for (url, source) in [
+            (
+                "https://github.com/qianxiaer/lite-office/releases/download/v0.1.2/LiteOffice_0.1.2_x64-setup.exe",
+                UpdateSource::GitHub,
+            ),
+            (
+                "https://git.askzhao.site/dl/personal/lite-office/v0.2.0/other.exe",
+                UpdateSource::Gitea,
+            ),
+            (
+                "https://github.com/qianxiaer/lite-office/releases/download/v0.2.0/lite-office.exe",
+                UpdateSource::Gitea,
+            ),
+            (
+                "https://github.com/qianxiaer/other-repo/releases/download/v0.2.0/lite-office.exe",
+                UpdateSource::GitHub,
+            ),
+        ] {
+            assert!(
+                validate_asset_url(url, source, "v0.2.0", "lite-office.exe").is_err(),
+                "should reject: {}",
+                url
+            );
+        }
+    }
+
+    #[test]
+    fn redirect_whitelist_allows_github_asset_hosts_only() {
+        for ok in [
+            "https://github.com/qianxiaer/lite-office/releases/download/v0.2.0/lite-office.exe",
+            "https://release-assets.githubusercontent.com/github-production-release-asset/123/abc?sp=r&sig=xyz",
+            "https://objects.githubusercontent.com/github-production-release-asset/123/abc?X-Amz-Signature=xyz",
+            "https://git.askzhao.site/dl/personal/lite-office/v0.2.0/lite-office.exe",
+        ] {
+            assert!(validate_redirect_url(ok).is_ok(), "should allow: {}", ok);
+        }
+        for bad in [
+            "http://release-assets.githubusercontent.com/a/b?sig=x",
+            "https://evil.githubusercontent.com/a/b?sig=x",
+            "https://release-assets.githubusercontent.com.evil.example/a?sig=x",
+            "https://github.com/qianxiaer/other/releases/download/v0.2.0/a.exe",
+            "https://github.com/qianxiaer/lite-office/releases/download/v0.2.0/a.exe?token=x",
+            "https://objects.githubusercontent.com/../etc/passwd?sig=x",
+            "https://user:pass@objects.githubusercontent.com/a?sig=x",
+            "https://objects.githubusercontent.com:8443/a?sig=x",
+        ] {
+            assert!(validate_redirect_url(bad).is_err(), "should reject: {}", bad);
+        }
     }
 
     #[test]
@@ -1302,7 +1646,22 @@ mod tests {
         ];
         for bad in cases {
             assert!(
-                validate_update_url(bad, UPDATE_DL_PREFIX).is_err(),
+                validate_update_url(bad, UpdateSource::Gitea, GITEA_DL_PREFIX).is_err(),
+                "should reject: {}",
+                bad
+            );
+        }
+        // GitHub 源同样拒绝 http/错仓库/带查询/资产域名直连（资产域名只允许出现在重定向跳）
+        for bad in [
+            "http://github.com/qianxiaer/lite-office/releases/latest/download/latest.json",
+            "https://github.com/qianxiaer/other/releases/latest/download/latest.json",
+            "https://github.com/qianxiaer/lite-office/releases/download/v0.2.0/a.exe?token=x",
+            "https://release-assets.githubusercontent.com/a/b?sig=x",
+            "https://objects.githubusercontent.com/a/b",
+        ] {
+            assert!(
+                validate_update_url(bad, UpdateSource::GitHub, GITHUB_DL_PREFIX).is_err()
+                    && validate_update_url(bad, UpdateSource::GitHub, GITHUB_LATEST_PREFIX).is_err(),
                 "should reject: {}",
                 bad
             );

@@ -1155,10 +1155,7 @@ async function handleStartUpdate() {
   closeApproved = true;
   try {
     await applyUpdateAndRestart({
-      staged_path: staged.staged_path,
-      target_version: staged.target_version,
-      asset_kind: staged.asset_kind,
-      expected_sha256: staged.sha256,
+      session_id: staged.session_id,
       reopen_files: reopenFiles,
     });
   } catch (err) {
