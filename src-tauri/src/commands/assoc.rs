@@ -552,7 +552,12 @@ mod tests {
     #[test]
     fn empty_selection_is_not_all() {
         assert!(choose_extensions(&Some(Vec::new())).is_err());
-        assert_eq!(choose_extensions(&None).unwrap().len(), 6);
+        assert_eq!(
+            choose_extensions(&None).unwrap().len(),
+            SUPPORTED_EXTENSIONS.len()
+        );
+        assert!(SUPPORTED_EXTENSIONS.iter().any(|(e, _)| *e == ".pptx"));
+        assert!(SUPPORTED_EXTENSIONS.iter().any(|(e, _)| *e == ".ppt"));
         assert_eq!(
             choose_extensions(&Some(vec!["xlsx".to_string()])).unwrap().len(),
             1
@@ -571,7 +576,7 @@ mod tests {
         #[cfg(target_os = "windows")]
         {
             let summary = res.expect("status");
-            assert_eq!(summary.items.len(), 6);
+            assert_eq!(summary.items.len(), SUPPORTED_EXTENSIONS.len());
             assert!(summary.items.iter().any(|i| i.ext == ".md"));
         }
     }
