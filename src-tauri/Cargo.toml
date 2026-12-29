@@ -30,10 +30,10 @@ url = "2"
 futures-util = "0.3"
 
 [target.'cfg(windows)'.dependencies]
-reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "stream"] }
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "stream", "system-proxy"] }
 
 [target.'cfg(not(windows))'.dependencies]
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream", "system-proxy"] }
 
 [profile.release]
 overflow-checks = true

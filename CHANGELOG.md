@@ -1,5 +1,9 @@
 # 更新日志
 
+## v0.1.8
+
+- 修复 Windows 端在线检查更新忽略系统代理的问题：为 `reqwest` 启用 `system-proxy` 特性，自动读取 Windows 系统代理配置（`Internet Settings`）及代理绕过列表，同时兼容 `HTTPS_PROXY` 等环境变量。
+
 ## v0.1.7
 
 - 清理仓库中的 Gitea 工作流、旧发版脚本提示与迁移文档残留，客户端在线检查更新收敛为纯 GitHub Releases 单源（完整保留白名单、Tag/文件名绑定、会话校验与 SHA-256 + PE 版本校验）。
