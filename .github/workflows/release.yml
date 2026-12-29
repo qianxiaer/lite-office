@@ -16,15 +16,20 @@ on:
 permissions:
   contents: write
 
+# 高2：全局串行。按 tag 分组时新版与重跑旧版可并行，旧版后完成会把 latest 降回去；
+# 改为所有发版共用一个组、排队执行（不取消正在跑的）。
 concurrency:
-  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  group: release
   cancel-in-progress: false
 
 jobs:
   release:
     runs-on: windows-latest
+    # 高3：不再设 job 级 GH_TOKEN。写权限 token 只挂在版本守卫与发布步骤的 env 上，
+    # npm postinstall / build.rs 等构建期第三方代码的环境里没有 token。
     env:
-      GH_TOKEN: ${{ github.token }}
+      # Windows runner Python stdout 默认 cp1252，打印中文会 UnicodeEncodeError
+      # （v0.1.5 首次发版实测），job 级启用 UTF-8（非凭据，可全局）。
       PYTHONUTF8: "1"
     steps:
       - name: 解析并校验 Tag
@@ -41,29 +46,53 @@ jobs:
           echo "RELEASE_TAG=${RELEASE_TAG}" >> "${GITHUB_ENV}"
           echo "RELEASE_VERSION=${RELEASE_TAG#v}" >> "${GITHUB_ENV}"
 
-      - name: 禁止重跑旧 Tag 降级 latest
+      - name: 禁止重跑旧 Tag 降级 latest（构建前守卫）
         shell: bash
+        env:
+          # 高3：写权限 token 只挂守卫与发布两类步骤，构建期第三方代码拿不到
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          LATEST_TAG="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name 2>/dev/null || true)"
-          export LATEST_TAG
-          echo "现有最新 Release: ${LATEST_TAG:-<无>}，本次: ${RELEASE_TAG}"
-          if [[ -n "${LATEST_TAG}" ]]; then
-            python3 - <<'PY'
-          import os, sys
+          # 高1：fail-closed。拉全部 Release（含 draft/prerelease）取最高版本比较，
+          # 不只看 latest 指针；只有 404（无 Release）放行，其它错误一律中止，
+          # 不再把查询失败吞成“没有最新版”。
+          if ALL_TAGS="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq '.[].tag_name' 2>.guard-err.txt)"; then
+            :
+          elif grep -q "HTTP 404" .guard-err.txt; then
+            echo "查询 Release 返回 404（无 Release），放行"
+            ALL_TAGS=""
+          else
+            echo "::error::查询现有 Release 失败，中止发版（fail-closed）：" >&2
+            cat .guard-err.txt >&2
+            exit 1
+          fi
+          rm -f .guard-err.txt
+          export ALL_TAGS
+          python3 - <<'PY'
+          import os, re, sys
           def parse(t):
-              parts = [int(x) for x in t.lstrip("v").split(".")]
-              return tuple((parts + [0, 0, 0, 0])[:4])
-          cur, latest = parse(os.environ["RELEASE_TAG"]), parse(os.environ["LATEST_TAG"])
-          if cur < latest:
-              print(f"::error::禁止降级发版：{os.environ['RELEASE_TAG']} 低于现有最新 {os.environ['LATEST_TAG']}", file=sys.stderr)
+              m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?", t.strip())
+              if not m:
+                  return None
+              return tuple(int(x) if x else 0 for x in m.groups())
+          cur = parse(os.environ["RELEASE_TAG"])
+          existing = [(parse(t), t.strip()) for t in os.environ.get("ALL_TAGS", "").splitlines() if t.strip()]
+          existing = [(v, t) for v, t in existing if v is not None]
+          if not existing:
+              print(f"现有 Release 无可比版本，本次 {os.environ['RELEASE_TAG']} 放行")
+              sys.exit(0)
+          highest_v, highest_t = max(existing)
+          print(f"现有最高 Release: {highest_t}，本次: {os.environ['RELEASE_TAG']}")
+          if cur < highest_v:
+              print(f"::error::禁止降级发版：{os.environ['RELEASE_TAG']} 低于现有最高 {highest_t}", file=sys.stderr)
               sys.exit(1)
           PY
-          fi
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
+          # 高3：不把写权限凭据持久化进 .git/config，构建期代码读不到
+          persist-credentials: false
 
       - name: 校验版本文件一致性
         shell: bash
@@ -82,11 +111,24 @@ jobs:
               print("版本不一致，已中止发版！", file=sys.stderr); sys.exit(1)
           PY
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 20
           cache: npm
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master 2026-12-10，toolchain 由下方 with 指定
+        with:
+          toolchain: stable
+
+      # 中7：发版路径先跑测试，tag 指向未过 CI 的提交也会在这里被拦下。
+      # Tauri 编译需要前端 dist 与图标，先构建前端产物再 cargo test（与 ci.yml rust job 同序）。
+      - name: 构建前端产物并跑 Rust 测试（发版前门禁）
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund
+          npm run gen-icons
+          npm run build
+          cargo test --manifest-path src-tauri/Cargo.toml
 
       - name: 构建 Windows 绿色单文件与 NSIS 安装包
         shell: bash
@@ -94,8 +136,6 @@ jobs:
           set -euo pipefail
           # 构建前清空历史 bundle，避免残留旧安装包被误捡（v0.1.3 串包教训）
           rm -rf src-tauri/target/release/bundle
-          npm ci --no-audit --no-fund
-          npm run gen-icons
           npx tauri build --bundles nsis
 
       - name: 精确收集产物、校验 PE 版本、生成 SHA256SUMS 与 latest.json
@@ -222,37 +262,155 @@ jobs:
           cat release-out/SHA256SUMS.txt
           ls -la release-out
 
-      - name: 发布 GitHub Release（幂等，资产覆盖同名）
+      - name: 禁止重跑旧 Tag 降级 latest（发布前复查）
         shell: bash
+        env:
+          # 高3：写权限 token 只挂守卫与发布两类步骤，构建期第三方代码拿不到
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
-            gh release edit "${RELEASE_TAG}" --title "LiteOffice ${RELEASE_TAG}" --notes-file .release-notes.md --latest
+          # 高1：fail-closed。拉全部 Release（含 draft/prerelease）取最高版本比较，
+          # 不只看 latest 指针；只有 404（无 Release）放行，其它错误一律中止，
+          # 不再把查询失败吞成“没有最新版”。
+          if ALL_TAGS="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq '.[].tag_name' 2>.guard-err.txt)"; then
+            :
+          elif grep -q "HTTP 404" .guard-err.txt; then
+            echo "查询 Release 返回 404（无 Release），放行"
+            ALL_TAGS=""
           else
-            gh release create "${RELEASE_TAG}" --title "LiteOffice ${RELEASE_TAG}" --notes-file .release-notes.md --latest --verify-tag
+            echo "::error::查询现有 Release 失败，中止发版（fail-closed）：" >&2
+            cat .guard-err.txt >&2
+            exit 1
           fi
+          rm -f .guard-err.txt
+          export ALL_TAGS
+          python3 - <<'PY'
+          import os, re, sys
+          def parse(t):
+              m = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?", t.strip())
+              if not m:
+                  return None
+              return tuple(int(x) if x else 0 for x in m.groups())
+          cur = parse(os.environ["RELEASE_TAG"])
+          existing = [(parse(t), t.strip()) for t in os.environ.get("ALL_TAGS", "").splitlines() if t.strip()]
+          existing = [(v, t) for v, t in existing if v is not None]
+          if not existing:
+              print(f"现有 Release 无可比版本，本次 {os.environ['RELEASE_TAG']} 放行")
+              sys.exit(0)
+          highest_v, highest_t = max(existing)
+          print(f"现有最高 Release: {highest_t}，本次: {os.environ['RELEASE_TAG']}")
+          if cur < highest_v:
+              print(f"::error::禁止降级发版：{os.environ['RELEASE_TAG']} 低于现有最高 {highest_t}", file=sys.stderr)
+              sys.exit(1)
+          PY
+
+      # 中6：原子发布。先以 draft 形态备齐四资产并核对，再一条命令转正式 + 切 latest；
+      # 中途失败只留 draft，latest 始终指向上一版完整资产，不指向残缺资产。
+      # 幂等重跑已发布的同版时先转回 draft 再覆盖资产，期间 latest 回落上一版，
+      # 失败也不会把残缺资产挂在 latest 上；重跑成功后恢复。
+      - name: 发布 GitHub Release（draft 备齐资产后转正式并切 latest，幂等）
+        shell: bash
+        env:
+          # 高3：写权限 token 只挂守卫与发布步骤
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for f in release-out/lite-office.exe "release-out/${SETUP_NAME}" release-out/SHA256SUMS.txt release-out/latest.json; do
+            if [[ ! -s "${f}" ]]; then
+              echo "::error::待发布资产缺失或为空: ${f}" >&2
+              exit 1
+            fi
+          done
+          if gh release view "${RELEASE_TAG}" --json isDraft >/dev/null 2>.release-err.txt; then
+            echo "Release ${RELEASE_TAG} 已存在，转回 draft 后覆盖资产"
+            gh release edit "${RELEASE_TAG}" --title "LiteOffice ${RELEASE_TAG}" --notes-file .release-notes.md --draft --prerelease=false
+          elif grep -qi "not found" .release-err.txt; then
+            echo "Release ${RELEASE_TAG} 不存在，创建 draft"
+            gh release create "${RELEASE_TAG}" --title "LiteOffice ${RELEASE_TAG}" --notes-file .release-notes.md --draft --verify-tag
+          else
+            echo "::error::查询 Release ${RELEASE_TAG} 失败，中止发布（fail-closed）：" >&2
+            cat .release-err.txt >&2
+            exit 1
+          fi
+          rm -f .release-err.txt
           gh release upload "${RELEASE_TAG}" \
             release-out/lite-office.exe \
             "release-out/${SETUP_NAME}" \
             release-out/SHA256SUMS.txt \
             release-out/latest.json \
             --clobber
+          # 转正式前核对 draft 上四资产齐全且大小与本地产物一致
+          ASSETS_JSON="$(gh release view "${RELEASE_TAG}" --json assets)"
+          export ASSETS_JSON
+          python3 - <<'PY'
+          import json, os, sys
+          want = ["lite-office.exe", os.environ["SETUP_NAME"], "SHA256SUMS.txt", "latest.json"]
+          assets = {a["name"]: a for a in json.loads(os.environ["ASSETS_JSON"]).get("assets") or []}
+          for name in want:
+              local_size = os.path.getsize(f"release-out/{name}")
+              remote = assets.get(name)
+              if remote is None or remote.get("size") != local_size:
+                  print(f"::error::draft 资产核对失败 {name}: 本地 {local_size} 字节，远端 {remote}", file=sys.stderr)
+                  sys.exit(1)
+              print(f"draft 资产核对 {name}: {local_size} 字节 OK")
+          PY
+          # 资产齐全后才转正式并切 latest（同一条命令，不留中间态）
+          gh release edit "${RELEASE_TAG}" --draft=false --prerelease=false --latest
 
-      - name: 匿名自检 latest.json 入口
+      # 中6：匿名自检不只验 tag 与资产名，还按 manifest 里的 sha256 实下载校验
+      # setup、exe（及 SHA256SUMS.txt）内容与 manifest 一致。本步不带任何 token。
+      - name: 匿名自检 latest.json 入口与资产哈希
         shell: bash
         run: |
           set -euo pipefail
-          URL="https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/latest.json"
-          for i in 1 2 3 4 5; do
-            if curl -fsSL -H 'Cache-Control: no-store' "${URL}" -o .latest-check.json; then break; fi
-            sleep 5
-          done
           python3 - <<'PY'
-          import json, os, sys
-          data = json.load(open(".latest-check.json", encoding="utf-8"))
-          tag = os.environ["RELEASE_TAG"]
-          names = [a.get("name") for a in data.get("assets") or []]
-          print(f"latest.json tag={data.get('tag_name')} assets={names}")
-          if data.get("tag_name") != tag or "lite-office.exe" not in names or "SHA256SUMS.txt" not in names:
-              print("latest.json 自检失败", file=sys.stderr); sys.exit(1)
+          import hashlib, json, os, re, sys, time, urllib.request
+
+          repo, tag = os.environ["GITHUB_REPOSITORY"], os.environ["RELEASE_TAG"]
+          setup = os.environ["SETUP_NAME"]
+          manifest_url = f"https://github.com/{repo}/releases/latest/download/latest.json"
+          want = [setup, "lite-office.exe", "SHA256SUMS.txt"]
+
+          def fetch(url):
+              req = urllib.request.Request(url, headers={"Cache-Control": "no-store", "User-Agent": "lite-office-release-selfcheck"})
+              return urllib.request.urlopen(req, timeout=120)
+
+          last_err = None
+          for attempt in range(1, 6):
+              try:
+                  with fetch(manifest_url) as r:
+                      data = json.load(r)
+                  if data.get("tag_name") != tag:
+                      raise ValueError(f"latest.json tag={data.get('tag_name')}，期望 {tag}（可能 CDN 未刷新）")
+                  assets = {a.get("name"): a for a in data.get("assets") or []}
+                  for name in want:
+                      a = assets.get(name)
+                      if not a:
+                          raise ValueError(f"latest.json 缺少资产 {name}，现有 {sorted(assets)}")
+                      expected_sha = (a.get("sha256") or "").lower()
+                      if not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+                          raise ValueError(f"{name} 在 manifest 中缺少合法 sha256: {expected_sha!r}")
+                      url = a.get("browser_download_url") or ""
+                      prefix = f"https://github.com/{repo}/releases/download/{tag}/"
+                      if not url.startswith(prefix):
+                          raise ValueError(f"{name} 下载地址异常: {url}")
+                      h, size = hashlib.sha256(), 0
+                      with fetch(url) as r:
+                          for chunk in iter(lambda: r.read(1 << 20), b""):
+                              h.update(chunk)
+                              size += len(chunk)
+                      if h.hexdigest() != expected_sha:
+                          raise ValueError(f"{name} sha256 不一致: 实下载 {h.hexdigest()}，manifest {expected_sha}")
+                      if a.get("size") is not None and size != a["size"]:
+                          raise ValueError(f"{name} 大小不一致: 实下载 {size}，manifest {a['size']}")
+                      print(f"匿名自检 {name}: {size} 字节 sha256 与 manifest 一致")
+                  print(f"latest.json 自检通过: tag={tag}")
+                  sys.exit(0)
+              except Exception as e:  # CDN 传播延迟时重试，最终失败仍非零退出
+                  last_err = e
+                  print(f"第 {attempt}/5 次自检未通过: {e}", file=sys.stderr)
+                  if attempt < 5:
+                      time.sleep(10)
+          print(f"::error::latest.json 匿名自检失败: {last_err}", file=sys.stderr)
+          sys.exit(1)
           PY
