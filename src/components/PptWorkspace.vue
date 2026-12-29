@@ -13,17 +13,31 @@ const emit = defineEmits<{
 }>();
 
 const current = ref(0);
-const stageEl = ref<HTMLElement | null>(null);
-const stageWidth = ref(960);
 
-const slideRatio = computed(() =>
-  props.data.slide_height_emu > 0
-    ? props.data.slide_width_emu / props.data.slide_height_emu
-    : 16 / 9
-);
+const slideRatio = computed(() => {
+  const ratio =
+    props.data.slide_height_emu > 0
+      ? props.data.slide_width_emu / props.data.slide_height_emu
+      : 16 / 9;
+  return Number.isFinite(ratio) ? Math.min(Math.max(ratio, 0.25), 4) : 16 / 9;
+});
 
 /** Reference slide width in points (EMU / 12700) for font scaling. */
-const slideWidthPt = computed(() => props.data.slide_width_emu / 12700);
+const slideWidthPt = computed(() => {
+  const pt = props.data.slide_width_emu / 12700;
+  return Number.isFinite(pt) && pt > 0 ? Math.min(Math.max(pt, 100), 4000) : 960;
+});
+
+/**
+ * Font size as container-query units: 100cqw is the slide's own width
+ * (screen stage or printed page alike), so text scales with whichever
+ * surface renders it. The old px-from-stage-width sizing overflowed
+ * and clipped on paper whenever print width differed from the screen.
+ */
+function fontCqw(pt: number): string {
+  const clamped = Number.isFinite(pt) ? Math.min(Math.max(pt, 4), 200) : 18;
+  return `${((clamped / slideWidthPt.value) * 100).toFixed(4)}cqw`;
+}
 
 const currentSlide = computed(() => props.data.slides[current.value]);
 
@@ -31,41 +45,87 @@ function goTo(idx: number) {
   current.value = Math.min(Math.max(idx, 0), props.data.slides.length - 1);
 }
 
+function clampFrac(v: number, lo: number, hi: number): number {
+  return Number.isFinite(v) ? Math.min(Math.max(v, lo), hi) : 0;
+}
+
 function shapeStyle(shape: PptShape): Record<string, string> {
   return {
-    left: `${shape.x * 100}%`,
-    top: `${shape.y * 100}%`,
-    width: `${shape.w * 100}%`,
-    height: `${shape.h * 100}%`,
+    left: `${clampFrac(shape.x, -1, 2) * 100}%`,
+    top: `${clampFrac(shape.y, -1, 2) * 100}%`,
+    width: `${clampFrac(shape.w, 0, 3) * 100}%`,
+    height: `${clampFrac(shape.h, 0, 3) * 100}%`,
     background: shape.fill_color || "transparent",
   };
 }
 
-/** Scale run font size (pt on the original slide) to rendered pixels. */
+/** Run font size (pt on the original slide) in slide-relative units. */
 function runStyle(run: { bold: boolean; italic: boolean; font_size?: number | null; color?: string | null }): Record<string, string> {
-  const pt = run.font_size ?? 18;
-  const px = (pt / slideWidthPt.value) * stageWidth.value;
   return {
     fontWeight: run.bold ? "700" : "400",
     fontStyle: run.italic ? "italic" : "normal",
-    fontSize: `${Math.max(px, 6)}px`,
+    fontSize: fontCqw(run.font_size ?? 18),
     color: run.color || "inherit",
   };
 }
 
-let resizeObserver: ResizeObserver | null = null;
+function paraStyle(para: { align?: string | null; level: number }): Record<string, string> {
+  const level = Number.isFinite(para.level) ? Math.min(Math.max(para.level, 0), 8) : 0;
+  return {
+    textAlign: para.align || "left",
+    // Indent in cqw too (1.2em at the 18pt base size), not fixed px.
+    paddingLeft: `calc(${fontCqw(18)} * ${level * 1.2})`,
+    // Base size so paragraph margins (em) scale with the slide.
+    fontSize: fontCqw(18),
+  };
+}
+
+/** Thumbnail label per slide, computed once (not on every render). */
+const thumbTexts = computed(() =>
+  props.data.slides.map((slide) => {
+    let text = "";
+    outer: for (const shape of slide.shapes) {
+      for (const para of shape.paragraphs) {
+        for (const run of para.runs) {
+          text += `${run.text} `;
+          if (text.length >= 60) break outer;
+        }
+      }
+    }
+    return text.trim().slice(0, 60) || "（无文字）";
+  })
+);
+
+/**
+ * The all-slides print surface is only mounted while printing. A large
+ * deck otherwise pays for a second full DOM (plus image decodes) on
+ * every open. beforeprint fires for both the app print flow
+ * (window.print) and Ctrl+P; Vue flushes the mount in a microtask
+ * before the print rendering is produced.
+ */
+const printArmed = ref(false);
+let printMedia: MediaQueryList | null = null;
+function armPrint() {
+  printArmed.value = true;
+}
+function disarmPrint() {
+  printArmed.value = false;
+}
+function onPrintMediaChange(e: MediaQueryListEvent) {
+  printArmed.value = e.matches;
+}
 onMounted(() => {
-  if (stageEl.value) {
-    stageWidth.value = stageEl.value.clientWidth || 960;
-    resizeObserver = new ResizeObserver((entries) => {
-      const w = entries[0]?.contentRect.width;
-      if (w) stageWidth.value = w;
-    });
-    resizeObserver.observe(stageEl.value);
-  }
+  window.addEventListener("beforeprint", armPrint);
+  window.addEventListener("afterprint", disarmPrint);
+  printMedia = window.matchMedia("print");
+  printMedia.addEventListener("change", onPrintMediaChange);
   emitStats();
 });
-onBeforeUnmount(() => resizeObserver?.disconnect());
+onBeforeUnmount(() => {
+  window.removeEventListener("beforeprint", armPrint);
+  window.removeEventListener("afterprint", disarmPrint);
+  printMedia?.removeEventListener("change", onPrintMediaChange);
+});
 
 function emitStats() {
   emit(
@@ -114,28 +174,20 @@ function onKeydown(e: KeyboardEvent) {
       <!-- Thumbnail rail -->
       <aside class="ppt-thumbs no-print" aria-label="幻灯片列表">
         <button
-          v-for="(slide, idx) in data.slides"
+          v-for="(_slide, idx) in data.slides"
           :key="idx"
           class="ppt-thumb"
           :class="{ active: idx === current }"
           @click="goTo(idx)"
         >
           <span class="ppt-thumb-num">{{ idx + 1 }}</span>
-          <span class="ppt-thumb-text">
-            {{
-              slide.shapes
-                .flatMap((s) => s.paragraphs.flatMap((p) => p.runs.map((r) => r.text)))
-                .join(" ")
-                .slice(0, 60) || "（无文字）"
-            }}
-          </span>
+          <span class="ppt-thumb-text">{{ thumbTexts[idx] }}</span>
         </button>
       </aside>
 
       <!-- Screen stage: current slide only -->
       <div class="ppt-stage-wrap screen-only">
         <div
-          ref="stageEl"
           class="ppt-slide"
           :style="{ aspectRatio: String(slideRatio) }"
           @click="goTo(current + 1)"
@@ -154,6 +206,7 @@ function onKeydown(e: KeyboardEvent) {
                 class="ppt-shape-img"
                 alt=""
                 draggable="false"
+                decoding="async"
               />
               <table v-else-if="shape.kind === 'table'" class="ppt-table">
                 <tbody>
@@ -166,10 +219,7 @@ function onKeydown(e: KeyboardEvent) {
                 <p
                   v-for="(para, pIdx) in shape.paragraphs"
                   :key="pIdx"
-                  :style="{
-                    textAlign: (para.align || 'left') as 'left' | 'center' | 'right' | 'justify',
-                    paddingLeft: `${para.level * 1.2}em`,
-                  }"
+                  :style="paraStyle(para)"
                 >
                   <span v-for="(run, rIdx) in para.runs" :key="rIdx" :style="runStyle(run)">{{
                     run.text
@@ -188,8 +238,9 @@ function onKeydown(e: KeyboardEvent) {
       </div>
     </div>
 
-    <!-- Print surface: every slide, one per page -->
-    <div class="ppt-print print-only" aria-hidden="true">
+    <!-- Print surface: every slide, one per page; mounted only while
+         printing so large decks don't carry a second full DOM. -->
+    <div v-if="printArmed" class="ppt-print print-only" aria-hidden="true">
       <div
         v-for="(slide, idx) in data.slides"
         :key="`print-${idx}`"
@@ -219,10 +270,7 @@ function onKeydown(e: KeyboardEvent) {
             <p
               v-for="(para, pIdx) in shape.paragraphs"
               :key="pIdx"
-              :style="{
-                textAlign: (para.align || 'left') as 'left' | 'center' | 'right' | 'justify',
-                paddingLeft: `${para.level * 1.2}em`,
-              }"
+              :style="paraStyle(para)"
             >
               <span v-for="(run, rIdx) in para.runs" :key="rIdx" :style="runStyle(run)">{{
                 run.text
@@ -326,6 +374,9 @@ function onKeydown(e: KeyboardEvent) {
 }
 .ppt-slide {
   position: relative;
+  /* Establishes the container that cqw font sizes resolve against:
+     the slide's own width on screen and on paper. */
+  container-type: inline-size;
   width: min(100%, 1100px);
   background: #ffffff;
   box-shadow: 0 2px 16px rgba(0, 0, 0, 0.15);
@@ -350,11 +401,14 @@ function onKeydown(e: KeyboardEvent) {
 .ppt-table {
   border-collapse: collapse;
   width: 100%;
-  font-size: 13px;
+  /* ~13px on a 960px-wide slide, scaling with the slide like run text. */
+  font-size: 1.35cqw;
 }
 .ppt-table td {
   border: 1px solid #d1d5db;
-  padding: 4px 8px;
+  padding: 0.4cqw 0.8cqw;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 .ppt-notes {
   width: min(100%, 1100px);

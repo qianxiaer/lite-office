@@ -1,7 +1,12 @@
 //! 免令牌更新引擎（GitHub Releases 为主源，Gitea 静态分发为过渡兜底源）：
 //! - 主源 https://github.com/qianxiaer/lite-office/releases/latest/download/latest.json
-//! - 兜底源 https://git.askzhao.site/dl/personal/lite-office/latest.json（过渡期保留，取两源中版本更高者）
-//! - 严格 HTTPS / Host / 端口 / 路径与每一跳重定向白名单；资产 URL 必须绑定目标 Tag 与文件名
+//! - 兜底源 https://git.askzhao.site/dl/personal/lite-office/latest.json（过渡期保留）
+//! - 双源并发拉取，先做资产完整性预检（SHA256SUMS + 可用 exe 资产同源同 Tag 绑定），
+//!   在可用源中取版本更高者；更高版本资产不完整时回退另一源的可用版本，不被其遮蔽
+//! - 严格 HTTPS / Host / 端口 / 路径与每一跳重定向白名单，且重定向目标与原始来源绑定
+//!   （GitHub 源只许 github.com 与 GitHub 资产域名，Gitea 源只许 git.askzhao.site）；
+//!   资产 URL 必须绑定目标 Tag 与文件名，资产类型由后端按资产名判定、不采信前端传入值
+//! - 下载会话 ID 为操作系统 CSPRNG 随机值且带过期时间，apply 只认后端会话
 //! - 严格数值 SemVer（3/4 段）只升不降
 //! - 流式下载限额 + SHA256SUMS.txt 强制校验 + Windows PE / VS_FIXEDFILEINFO 校验
 //! - Windows 同目录原子换名热替换 + --wait-pid 协作退出与残留清理
@@ -19,7 +24,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, State};
@@ -80,6 +85,8 @@ const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_DOWNLOAD_RETRIES: usize = 2;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 const UPDATE_TMP_PREFIX: &str = ".lite-office-update-";
+/// 下载会话有效期：下载校验通过后须在此时间内 apply，过期须重新下载。
+const SESSION_TTL: Duration = Duration::from_secs(2 * 60 * 60);
 
 struct StagedFileGuard {
     path: PathBuf,
@@ -115,6 +122,7 @@ struct StagedSession {
     asset_kind: String,
     sha256: String,
     size: u64,
+    created_at: Instant,
 }
 
 /// 全局下载互斥、协作取消与已暂存下载会话状态。
@@ -123,19 +131,115 @@ pub struct UpdaterState {
     downloading: AtomicBool,
     cancel_flag: AtomicBool,
     session: Mutex<Option<StagedSession>>,
-    session_counter: AtomicU64,
 }
 
-fn new_session_id(counter: u64) -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let mut hasher = Sha256::new();
-    hasher.update(nanos.to_le_bytes());
-    hasher.update(std::process::id().to_le_bytes());
-    hasher.update(counter.to_le_bytes());
-    format!("{:x}", hasher.finalize())[..32].to_string()
+#[cfg(windows)]
+#[link(name = "bcrypt")]
+extern "system" {
+    fn BCryptGenRandom(
+        h_algorithm: *mut std::ffi::c_void,
+        pb_buffer: *mut u8,
+        cb_buffer: u32,
+        dw_flags: u32,
+    ) -> i32;
+}
+
+/// 用操作系统 CSPRNG 填充随机字节（Windows BCryptGenRandom / Unix /dev/urandom）。
+/// 失败直接报错，绝不退回时间戳/计数器等可预测来源。
+fn fill_random_bytes(buf: &mut [u8]) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status != 0 {
+            return Err(format!("生成更新会话随机数失败（BCrypt 状态 {:#x}）", status));
+        }
+        Ok(())
+    }
+    #[cfg(unix)]
+    {
+        let mut f = File::open("/dev/urandom")
+            .map_err(|e| format!("生成更新会话随机数失败: {}", e))?;
+        f.read_exact(buf)
+            .map_err(|e| format!("生成更新会话随机数失败: {}", e))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = buf;
+        Err("当前平台无可用的系统随机数来源".to_string())
+    }
+}
+
+/// 会话 ID：32 字节 CSPRNG 随机数的十六进制编码（64 字符），不可预测。
+fn new_session_id() -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    fill_random_bytes(&mut bytes)?;
+    let mut id = String::with_capacity(64);
+    for b in bytes {
+        id.push_str(&format!("{:02x}", b));
+    }
+    Ok(id)
+}
+
+/// 会话 ID 比较不因首个不同字节提前返回，避免逐字节试探。
+fn session_id_matches(expected: &str, presented: &str) -> bool {
+    let (a, b) = (expected.as_bytes(), presented.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+fn session_is_expired(created_at: Instant, now: Instant, ttl: Duration) -> bool {
+    now.duration_since(created_at) > ttl
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SessionRejection {
+    /// 无会话或 ID 不匹配（不清除已有会话，防伪造请求顶掉合法会话）
+    Mismatch,
+    /// 会话已过期（调用方应清除会话并删除暂存文件）
+    Expired,
+    /// 会话内容本身不合法（资产类型与资产名不一致、降级等）
+    Invalid(String),
+}
+
+/// apply 前的会话制校验：ID 匹配、未过期、资产类型与资产名后端判定一致、只升不降。
+fn validate_staged_session(
+    session: &StagedSession,
+    presented_id: &str,
+    current_ver: ParsedVersion,
+    now: Instant,
+) -> Result<(), SessionRejection> {
+    if !session_id_matches(&session.id, presented_id) {
+        return Err(SessionRejection::Mismatch);
+    }
+    if session_is_expired(session.created_at, now, SESSION_TTL) {
+        return Err(SessionRejection::Expired);
+    }
+    match backend_asset_kind(&session.asset_name) {
+        Ok(kind) if kind == session.asset_kind => {}
+        _ => {
+            return Err(SessionRejection::Invalid(
+                "更新会话资产类型与资产名不一致，请重新下载更新".to_string(),
+            ))
+        }
+    }
+    if session.target_version <= current_ver {
+        return Err(SessionRejection::Invalid("禁止降级或同版本替换".to_string()));
+    }
+    Ok(())
 }
 
 struct DownloadingGuard<'a>(&'a AtomicBool);
@@ -351,11 +455,12 @@ pub fn source_of_url(raw: &str) -> Result<UpdateSource, String> {
     }
 }
 
-/// 每一跳重定向校验：只允许 GET 下载链路上的
-/// - 同源初始白名单 URL（github.com 下载前缀 / Gitea 分发前缀，无查询参数），或
-/// - GitHub 资产域名（release-assets / objects.githubusercontent.com，https/443，
-///   允许签名查询参数，但路径无穿越、无 userinfo）。
-pub fn validate_redirect_url(raw: &str) -> Result<(), String> {
+/// 每一跳重定向校验，且目标必须与原始来源绑定：
+/// - GitHub 源：只允许 github.com 下载前缀（latest 入口与按 Tag 下载入口，无查询参数），
+///   或 GitHub 资产域名（release-assets / objects.githubusercontent.com，https/443，
+///   允许签名查询参数，但路径无穿越、无 userinfo）；跳到 Gitea 一律拒绝。
+/// - Gitea 源：只允许 git.askzhao.site 分发前缀；跳到 GitHub / GitHub 资产域名一律拒绝。
+pub fn validate_redirect_url(raw: &str, origin: UpdateSource) -> Result<(), String> {
     let trimmed = raw.trim();
     if trimmed.bytes().any(|b| b == 0 || b == b'\\' || b < 0x20 || b == 0x7f) {
         return Err("重定向 URL 包含非法字符".to_string());
@@ -373,8 +478,8 @@ pub fn validate_redirect_url(raw: &str) -> Result<(), String> {
     if parsed.port_or_known_default() != Some(443) || parsed.port().is_some_and(|p| p != 443) {
         return Err("重定向仅允许 443 端口".to_string());
     }
-    match parsed.host_str() {
-        Some(GITHUB_HOST) => {
+    match (origin, parsed.host_str()) {
+        (UpdateSource::GitHub, Some(GITHUB_HOST)) => {
             // latest 入口与按 Tag 下载入口都允许；validate_update_url 负责无查询/穿越校验
             validate_update_url(trimmed, UpdateSource::GitHub, GITHUB_DL_PREFIX)
                 .or_else(|_| {
@@ -382,10 +487,10 @@ pub fn validate_redirect_url(raw: &str) -> Result<(), String> {
                 })
                 .map(|_| ())
         }
-        Some(GITEA_HOST) => {
+        (UpdateSource::Gitea, Some(GITEA_HOST)) => {
             validate_update_url(trimmed, UpdateSource::Gitea, GITEA_DL_PREFIX).map(|_| ())
         }
-        Some(host) if GITHUB_ASSET_HOSTS.contains(&host) => {
+        (UpdateSource::GitHub, Some(host)) if GITHUB_ASSET_HOSTS.contains(&host) => {
             let lower_path = parsed.path().to_ascii_lowercase();
             for forbidden in ["%2e", "%2f", "%5c", "%00"] {
                 if lower_path.contains(forbidden) {
@@ -406,28 +511,28 @@ pub fn validate_redirect_url(raw: &str) -> Result<(), String> {
             }
             Ok(())
         }
-        other => Err(format!("重定向主机不在白名单内: {:?}", other)),
+        (_, other) => Err(format!(
+            "重定向主机与原始更新来源不绑定或不在白名单内: {:?}",
+            other
+        )),
     }
 }
 
+/// 构建绑定原始来源的 HTTP 客户端：每一跳重定向都按该来源校验（见 validate_redirect_url）。
 fn build_http_client(
     total_timeout: Option<Duration>,
     read_timeout: Duration,
-    allow_redirects: bool,
+    origin: UpdateSource,
 ) -> Result<reqwest::Client, String> {
-    let policy = if allow_redirects {
-        reqwest::redirect::Policy::custom(|attempt| {
-            if attempt.previous().len() >= MAX_REDIRECTS {
-                return attempt.error("更新地址重定向次数过多");
-            }
-            if let Err(err) = validate_redirect_url(attempt.url().as_str()) {
-                return attempt.error(format!("已拦截不安全的重定向: {}", err));
-            }
-            attempt.follow()
-        })
-    } else {
-        reqwest::redirect::Policy::none()
-    };
+    let policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= MAX_REDIRECTS {
+            return attempt.error("更新地址重定向次数过多");
+        }
+        if let Err(err) = validate_redirect_url(attempt.url().as_str(), origin) {
+            return attempt.error(format!("已拦截不安全的重定向: {}", err));
+        }
+        attempt.follow()
+    });
 
     let mut builder = reqwest::Client::builder()
         .user_agent(format!("LiteOffice/{}", env!("CARGO_PKG_VERSION")))
@@ -528,6 +633,13 @@ fn is_safe_asset_name(name: &str) -> bool {
         && !name.contains(':')
         && !name.ends_with('.')
         && !name.ends_with(' ')
+}
+
+/// 资产类型只由后端按资产名判定，前端传入的 asset_kind 一律不采信：
+/// 含 setup/installer 的 exe 为安装包，其余 exe 为便携版，非 exe 直接拒绝。
+fn backend_asset_kind(name: &str) -> Result<&'static str, String> {
+    classify_asset_kind(name)
+        .ok_or_else(|| format!("更新资产 {} 不是可识别的 exe 资产", name))
 }
 
 fn classify_asset_kind(name: &str) -> Option<&'static str> {
@@ -898,48 +1010,37 @@ async fn fetch_manifest(
     Ok((manifest, ver))
 }
 
-#[tauri::command]
-pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
-    let current_raw = env!("CARGO_PKG_VERSION");
-    let current_ver = ParsedVersion::parse_plain(current_raw)?;
-    let client = build_http_client(Some(REQUEST_TIMEOUT), REQUEST_TIMEOUT, true)?;
+/// 单源清单经资产完整性预检后的候选：usable 表示 SHA256SUMS 与至少一个 exe 资产
+/// 都同源且精确绑定该源 Tag/文件名、大小不超限，可真正下载更新。
+struct SourceCandidate {
+    source: UpdateSource,
+    version: ParsedVersion,
+    tag_name: String,
+    name: Option<String>,
+    body: Option<String>,
+    published_at: Option<String>,
+    html_url: Option<String>,
+    portable: Option<UpdateAssetInfo>,
+    installer: Option<UpdateAssetInfo>,
+    sha256sums_url: Option<String>,
+    usable: bool,
+    unusable_reason: Option<String>,
+}
 
-    // 双源过渡：GitHub Releases 为主源，Gitea 静态分发为兜底源；
-    // 两源都拉取（任一失败不影响另一源），取版本更高者，同版本优先 GitHub。
-    // 老客户端只认 Gitea，因此过渡版必须同时发到 Gitea 静态分发，老客户端才能升上来；
-    // 升到过渡版后即切到 GitHub 主源，Gitea 侧此后可冻结但不要删（见 README 过渡说明）。
-    let github = fetch_manifest(
-        &client,
-        UpdateSource::GitHub,
-        UPDATE_LATEST_URL,
-        GITHUB_LATEST_PREFIX,
-    )
-    .await;
-    let gitea = fetch_manifest(
-        &client,
-        UpdateSource::Gitea,
-        GITEA_LATEST_URL,
-        GITEA_DL_PREFIX,
-    )
-    .await;
-    let (source, manifest, latest_ver) = match (github, gitea) {
-        (Ok((gm, gv)), Ok((tm, tv))) => {
-            if tv > gv {
-                (UpdateSource::Gitea, tm, tv)
-            } else {
-                (UpdateSource::GitHub, gm, gv)
-            }
-        }
-        (Ok((gm, gv)), Err(_)) => (UpdateSource::GitHub, gm, gv),
-        (Err(_), Ok((tm, tv))) => (UpdateSource::Gitea, tm, tv),
-        (Err(ge), Err(te)) => {
-            return Err(format!(
-                "检查更新失败：GitHub 源（{}）；Gitea 兜底源（{}）",
-                ge, te
-            ))
-        }
-    };
+fn source_label(source: UpdateSource) -> &'static str {
+    match source {
+        UpdateSource::GitHub => "GitHub",
+        UpdateSource::Gitea => "Gitea",
+    }
+}
 
+/// 资产完整性预检：逐个资产做同源 + Tag/文件名精确绑定校验，不合格的直接丢弃；
+/// 预检后缺 SHA256SUMS 或无可用 exe 资产的源标记为不可用，不参与版本比较遮蔽另一源。
+fn evaluate_manifest(
+    source: UpdateSource,
+    manifest: ReleaseManifest,
+    version: ParsedVersion,
+) -> SourceCandidate {
     let html_url = manifest
         .html_url
         .as_deref()
@@ -999,6 +1100,178 @@ pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
     let portable = portable_candidates.into_iter().next();
     let installer = installer_candidates.into_iter().next();
 
+    let mut missing: Vec<&str> = Vec::new();
+    if sha256sums_url.is_none() {
+        missing.push("缺少同源同 Tag 绑定的 SHA256SUMS.txt");
+    }
+    if portable.is_none() && installer.is_none() {
+        missing.push("无同源同 Tag 绑定的可用 exe 资产");
+    }
+    let usable = missing.is_empty();
+    let unusable_reason = if usable {
+        None
+    } else {
+        Some(missing.join("；"))
+    };
+
+    SourceCandidate {
+        source,
+        version,
+        tag_name: manifest.tag_name,
+        name: manifest.name,
+        body: manifest.body,
+        published_at: manifest.published_at,
+        html_url,
+        portable,
+        installer,
+        sha256sums_url,
+        usable,
+        unusable_reason,
+    }
+}
+
+/// 在预检后的候选中选源（entries: 来源/版本/是否可用，返回下标）：
+/// - 有可用源时取可用源中版本最高者（同版本优先 GitHub）；更高版本源资产不完整
+///   只记日志回退，不遮蔽可用版本；
+/// - 可用源版本不高于当前、但存在资产不完整的更高版本时报错（不能假报已是最新）；
+/// - 无可用源时：最高版本不高于当前则照常返回（无需更新，资产缺失不影响），
+///   高于当前则报错说明资产不完整。
+fn select_candidate_index(
+    entries: &[(UpdateSource, ParsedVersion, bool)],
+    current_ver: ParsedVersion,
+) -> Result<usize, String> {
+    if entries.is_empty() {
+        return Err("无可用的更新来源".to_string());
+    }
+    let best_of = |want_usable: bool| -> Option<usize> {
+        entries
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, _, usable))| *usable == want_usable)
+            .max_by_key(|(_, (source, version, _))| {
+                (*version, *source == UpdateSource::GitHub)
+            })
+            .map(|(i, _)| i)
+    };
+    if let Some(best) = best_of(true) {
+        if entries[best].1 > current_ver {
+            return Ok(best);
+        }
+        if let Some(broken) = best_of(false) {
+            if entries[broken].1 > current_ver {
+                return Err(format!(
+                    "发现新版本 {}（{} 源），但其更新资产不完整，暂时无法更新；另一源可用版本不高于当前版本 {}",
+                    entries[broken].1.canonical_string(),
+                    source_label(entries[broken].0),
+                    current_ver.canonical_string()
+                ));
+            }
+        }
+        return Ok(best);
+    }
+    let best = best_of(false).expect("entries 非空时必有候选");
+    if entries[best].1 <= current_ver {
+        Ok(best)
+    } else {
+        Err(format!(
+            "发现新版本 {}（{} 源），但其更新资产不完整，暂时无法更新",
+            entries[best].1.canonical_string(),
+            source_label(entries[best].0)
+        ))
+    }
+}
+
+#[tauri::command]
+pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
+    let current_raw = env!("CARGO_PKG_VERSION");
+    let current_ver = ParsedVersion::parse_plain(current_raw)?;
+
+    // 双源过渡：GitHub Releases 为主源，Gitea 静态分发为兜底源。两源并发拉取
+    // （各自客户端绑定来源做重定向校验），不再先等主源超时才轮到兜底源；
+    // 任一源失败/资产不完整都留日志，不静默吞掉。老客户端只认 Gitea，因此过渡版
+    // 必须同时发到 Gitea 静态分发，老客户端才能升上来；升到过渡版后即切到 GitHub
+    // 主源，Gitea 侧此后可冻结但不要删（见 README 过渡说明）。
+    let github_client = build_http_client(
+        Some(REQUEST_TIMEOUT),
+        REQUEST_TIMEOUT,
+        UpdateSource::GitHub,
+    )?;
+    let gitea_client = build_http_client(
+        Some(REQUEST_TIMEOUT),
+        REQUEST_TIMEOUT,
+        UpdateSource::Gitea,
+    )?;
+    let (github, gitea) = futures_util::future::join(
+        fetch_manifest(
+            &github_client,
+            UpdateSource::GitHub,
+            UPDATE_LATEST_URL,
+            GITHUB_LATEST_PREFIX,
+        ),
+        fetch_manifest(
+            &gitea_client,
+            UpdateSource::Gitea,
+            GITEA_LATEST_URL,
+            GITEA_DL_PREFIX,
+        ),
+    )
+    .await;
+
+    let mut candidates: Vec<SourceCandidate> = Vec::new();
+    let mut source_errors: Vec<String> = Vec::new();
+    for (source, result) in [
+        (UpdateSource::GitHub, github),
+        (UpdateSource::Gitea, gitea),
+    ] {
+        match result {
+            Ok((manifest, version)) => {
+                let candidate = evaluate_manifest(source, manifest, version);
+                if !candidate.usable {
+                    eprintln!(
+                        "[updater] {} 源 {} 资产预检不通过：{}",
+                        source_label(source),
+                        candidate.version.canonical_string(),
+                        candidate.unusable_reason.as_deref().unwrap_or("资产不完整")
+                    );
+                }
+                candidates.push(candidate);
+            }
+            Err(err) => {
+                eprintln!("[updater] {} 源检查更新失败：{}", source_label(source), err);
+                source_errors.push(format!("{} 源（{}）", source_label(source), err));
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Err(format!("检查更新失败：{}", source_errors.join("；")));
+    }
+
+    let entries: Vec<(UpdateSource, ParsedVersion, bool)> = candidates
+        .iter()
+        .map(|c| (c.source, c.version, c.usable))
+        .collect();
+    let selected = select_candidate_index(&entries, current_ver).map_err(|err| {
+        if source_errors.is_empty() {
+            err
+        } else {
+            format!("{}（另一源失败：{}）", err, source_errors.join("；"))
+        }
+    })?;
+    // 选定可用版本低于另一源的资产不完整版本时留日志，便于排查发版资产缺失
+    for (i, c) in candidates.iter().enumerate() {
+        if i != selected && !c.usable && c.version > candidates[selected].version {
+            eprintln!(
+                "[updater] {} 源版本 {} 更高但资产不完整，回退到 {} 源可用版本 {}",
+                source_label(c.source),
+                c.version.canonical_string(),
+                source_label(candidates[selected].source),
+                candidates[selected].version.canonical_string()
+            );
+        }
+    }
+    let candidate = candidates.into_iter().nth(selected).expect("下标来自候选列表");
+    let latest_ver = candidate.version;
+
     let (can_hot_swap, writable_reason) = match current_exe_path()
         .and_then(|p| {
             p.parent()
@@ -1010,29 +1283,29 @@ pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
     };
 
     let has_update = latest_ver > current_ver;
-    let preferred_asset = if can_hot_swap && portable.is_some() {
-        portable
+    let preferred_asset = if can_hot_swap && candidate.portable.is_some() {
+        candidate.portable
     } else {
-        installer.clone().or(portable)
+        candidate.installer.clone().or(candidate.portable)
     };
-    let fallback_installer = installer;
+    let fallback_installer = candidate.installer;
 
     Ok(UpdateCheckResult {
         current_version: current_ver.canonical_string(),
         latest_version: latest_ver.canonical_string(),
-        tag_name: manifest.tag_name,
-        release_name: manifest
+        tag_name: candidate.tag_name,
+        release_name: candidate
             .name
             .unwrap_or_else(|| format!("LiteOffice {}", latest_ver.canonical_string())),
-        notes: manifest.body.unwrap_or_default(),
-        published_at: manifest.published_at,
-        html_url,
+        notes: candidate.body.unwrap_or_default(),
+        published_at: candidate.published_at,
+        html_url: candidate.html_url,
         has_update,
         can_hot_swap,
         writable_reason,
         preferred_asset,
         fallback_installer,
-        sha256sums_url,
+        sha256sums_url: candidate.sha256sums_url,
         is_dev_build: cfg!(debug_assertions),
     })
 }
@@ -1065,9 +1338,9 @@ pub async fn download_update(
     if !is_safe_asset_name(&req.asset_name) {
         return Err("更新资产文件名不合法".to_string());
     }
-    if req.asset_kind != "portable_exe" && req.asset_kind != "installer" {
-        return Err("未知的更新资产类型".to_string());
-    }
+    // 资产类型由后端按资产名判定，前端传入的 asset_kind 不采信
+    // （防前端把安装包伪装成便携版走热替换、或反之）。
+    let asset_kind = backend_asset_kind(&req.asset_name)?;
     if req.expected_size > MAX_UPDATE_ASSET_BYTES {
         return Err("更新资产超过允许的大小上限".to_string());
     }
@@ -1084,7 +1357,7 @@ pub async fn download_update(
 
     // 1. 拉取并解析 SHA256SUMS.txt（小文件使用总超时 20s）
     emit_progress(&app, "fetching_sums", 0, req.expected_size, 0);
-    let meta_client = build_http_client(Some(REQUEST_TIMEOUT), REQUEST_TIMEOUT, true)?;
+    let meta_client = build_http_client(Some(REQUEST_TIMEOUT), REQUEST_TIMEOUT, source)?;
     let sums_bytes =
         fetch_bytes_limited(&meta_client, &sums_url, MAX_SHA256SUMS_BYTES, "校验清单 SHA256SUMS.txt")
             .await?;
@@ -1108,7 +1381,7 @@ pub async fn download_update(
     }
 
     // 2. 确定落盘路径：portable_exe 同目录暂存确保同卷原子 rename
-    let staged_path = if req.asset_kind == "portable_exe" {
+    let staged_path = if asset_kind == "portable_exe" {
         let exe = current_exe_path()?;
         let parent = exe
             .parent()
@@ -1138,7 +1411,7 @@ pub async fn download_update(
         .map_err(|e| format!("创建临时更新文件失败: {}", e))?;
 
     // 3. 流式下载（无总生命周期超时，仅 30s 空闲读超时）并支持最多 2 次 Range 断点续传
-    let download_client = build_http_client(None, DOWNLOAD_READ_TIMEOUT, true)?;
+    let download_client = build_http_client(None, DOWNLOAD_READ_TIMEOUT, source)?;
     let mut hasher = Sha256::new();
     let mut downloaded = 0u64;
     let mut total = req.expected_size;
@@ -1287,17 +1560,19 @@ pub async fn download_update(
     // 只验便携版时，旧安装包 + 与之匹配的旧 SHA256SUMS 能绕过只升不降。
     verify_pe_file_and_version(&staged_path, target_ver)?;
 
-    // 全部校验通过后才保留文件，并登记后端下载会话；前端只拿到会话 ID。
+    // 全部校验通过后才保留文件，并登记后端下载会话；前端只拿到随机会话 ID。
+    // 先生成 ID 再解除暂存清理，随机数失败时暂存文件仍会被清掉。
+    let session_id = new_session_id()?;
     temp_guard.disarm();
-    let counter = state.session_counter.fetch_add(1, Ordering::SeqCst);
     let session = StagedSession {
-        id: new_session_id(counter),
+        id: session_id,
         staged_path: staged_path.clone(),
         target_version: target_ver,
         asset_name: req.asset_name.clone(),
-        asset_kind: req.asset_kind.clone(),
+        asset_kind: asset_kind.to_string(),
         sha256: actual_hash.clone(),
         size: downloaded,
+        created_at: Instant::now(),
     };
     let session_id = session.id.clone();
     if let Ok(mut slot) = state.session.lock() {
@@ -1315,7 +1590,7 @@ pub async fn download_update(
         session_id,
         target_version: target_ver.canonical_string(),
         asset_name: req.asset_name,
-        asset_kind: req.asset_kind,
+        asset_kind: asset_kind.to_string(),
         sha256: actual_hash,
         size: downloaded,
     })
@@ -1341,27 +1616,35 @@ pub fn apply_update_and_restart(
 
     // 只认后端下载会话：路径/目标版本/类型/摘要全部取自下载时登记的会话，
     // 前端只回传会话 ID，无法指定任意文件或伪造期望哈希。
-    let session = {
-        let slot = state
-            .session
-            .lock()
-            .map_err(|_| "更新会话状态异常，请重新下载更新".to_string())?;
-        match slot.as_ref() {
-            Some(s) if s.id == req.session_id => s.clone(),
-            _ => return Err("更新会话不存在或已失效，请重新下载更新".to_string()),
-        }
-    };
     let clear_session = |state: &UpdaterState| {
         if let Ok(mut slot) = state.session.lock() {
             *slot = None;
         }
     };
-
+    let session = {
+        let slot = state
+            .session
+            .lock()
+            .map_err(|_| "更新会话状态异常，请重新下载更新".to_string())?;
+        slot.clone()
+    };
+    let Some(session) = session else {
+        return Err("更新会话不存在或已失效，请重新下载更新".to_string());
+    };
     let current_ver = ParsedVersion::parse_plain(env!("CARGO_PKG_VERSION"))?;
-    let target_ver = session.target_version;
-    if target_ver <= current_ver {
-        return Err("禁止降级或同版本替换".to_string());
+    match validate_staged_session(&session, &req.session_id, current_ver, Instant::now()) {
+        Ok(()) => {}
+        Err(SessionRejection::Mismatch) => {
+            return Err("更新会话不存在或已失效，请重新下载更新".to_string())
+        }
+        Err(SessionRejection::Expired) => {
+            let _ = fs::remove_file(&session.staged_path);
+            clear_session(&state);
+            return Err("更新会话已过期，请重新下载更新".to_string());
+        }
+        Err(SessionRejection::Invalid(msg)) => return Err(msg),
     }
+    let target_ver = session.target_version;
     let staged_path = session.staged_path.clone();
     if !staged_path.is_file() {
         clear_session(&state);
@@ -1607,16 +1890,22 @@ mod tests {
     }
 
     #[test]
-    fn redirect_whitelist_allows_github_asset_hosts_only() {
+    fn redirect_whitelist_bound_to_origin_source() {
+        // GitHub 源：github.com 下载前缀与 GitHub 资产域名允许，跳 Gitea 拒绝
         for ok in [
             "https://github.com/qianxiaer/lite-office/releases/download/v0.2.0/lite-office.exe",
+            "https://github.com/qianxiaer/lite-office/releases/latest/download/latest.json",
             "https://release-assets.githubusercontent.com/github-production-release-asset/123/abc?sp=r&sig=xyz",
             "https://objects.githubusercontent.com/github-production-release-asset/123/abc?X-Amz-Signature=xyz",
-            "https://git.askzhao.site/dl/personal/lite-office/v0.2.0/lite-office.exe",
         ] {
-            assert!(validate_redirect_url(ok).is_ok(), "should allow: {}", ok);
+            assert!(
+                validate_redirect_url(ok, UpdateSource::GitHub).is_ok(),
+                "github origin should allow: {}",
+                ok
+            );
         }
         for bad in [
+            "https://git.askzhao.site/dl/personal/lite-office/v0.2.0/lite-office.exe",
             "http://release-assets.githubusercontent.com/a/b?sig=x",
             "https://evil.githubusercontent.com/a/b?sig=x",
             "https://release-assets.githubusercontent.com.evil.example/a?sig=x",
@@ -1626,8 +1915,236 @@ mod tests {
             "https://user:pass@objects.githubusercontent.com/a?sig=x",
             "https://objects.githubusercontent.com:8443/a?sig=x",
         ] {
-            assert!(validate_redirect_url(bad).is_err(), "should reject: {}", bad);
+            assert!(
+                validate_redirect_url(bad, UpdateSource::GitHub).is_err(),
+                "github origin should reject: {}",
+                bad
+            );
         }
+        // Gitea 源：只允许 git.askzhao.site 分发前缀，跳 GitHub / 资产域名拒绝
+        assert!(validate_redirect_url(
+            "https://git.askzhao.site/dl/personal/lite-office/v0.2.0/lite-office.exe",
+            UpdateSource::Gitea
+        )
+        .is_ok());
+        for bad in [
+            "https://github.com/qianxiaer/lite-office/releases/download/v0.2.0/lite-office.exe",
+            "https://release-assets.githubusercontent.com/a/b?sig=x",
+            "https://objects.githubusercontent.com/a/b?sig=x",
+            "https://git.askzhao.site/dl/personal/other/v0.2.0/a.exe",
+            "https://git.askzhao.site/dl/personal/lite-office/v0.2.0/a.exe?token=x",
+        ] {
+            assert!(
+                validate_redirect_url(bad, UpdateSource::Gitea).is_err(),
+                "gitea origin should reject: {}",
+                bad
+            );
+        }
+    }
+
+    fn manifest_with_assets(tag: &str, assets: Vec<ManifestAsset>) -> ReleaseManifest {
+        ReleaseManifest {
+            tag_name: tag.to_string(),
+            name: None,
+            body: None,
+            html_url: None,
+            draft: false,
+            prerelease: false,
+            published_at: None,
+            assets,
+        }
+    }
+
+    fn manifest_asset(name: &str, url: &str) -> ManifestAsset {
+        ManifestAsset {
+            name: name.to_string(),
+            size: 1024,
+            sha256: None,
+            browser_download_url: url.to_string(),
+        }
+    }
+
+    #[test]
+    fn manifest_precheck_requires_sums_and_bound_exe() {
+        let v = ParsedVersion(0, 2, 0, 0);
+        // 完整：SHA256SUMS + 便携版 + 安装包同源同 Tag 绑定
+        let full = evaluate_manifest(
+            UpdateSource::GitHub,
+            manifest_with_assets(
+                "v0.2.0",
+                vec![
+                    manifest_asset("SHA256SUMS.txt", "https://github.com/qianxiaer/lite-office/releases/download/v0.2.0/SHA256SUMS.txt"),
+                    manifest_asset("other.exe", "https://github.com/qianxiaer/lite-office/releases/download/v0.2.0/other.exe"),
+                    manifest_asset("lite-office.exe", "https://github.com/qianxiaer/lite-office/releases/download/v0.2.0/lite-office.exe"),
+                    manifest_asset("LiteOffice_0.2.0_x64-setup.exe", "https://github.com/qianxiaer/lite-office/releases/download/v0.2.0/LiteOffice_0.2.0_x64-setup.exe"),
+                ],
+            ),
+            v,
+        );
+        assert!(full.usable, "reason: {:?}", full.unusable_reason);
+        assert_eq!(full.portable.as_ref().map(|a| a.name.as_str()), Some("lite-office.exe"));
+        assert!(full.installer.is_some());
+        assert!(full.sha256sums_url.is_some());
+
+        // 缺 SHA256SUMS -> 不可用
+        let no_sums = evaluate_manifest(
+            UpdateSource::Gitea,
+            manifest_with_assets(
+                "v0.3.0",
+                vec![manifest_asset("lite-office.exe", "https://git.askzhao.site/dl/personal/lite-office/v0.3.0/lite-office.exe")],
+            ),
+            ParsedVersion(0, 3, 0, 0),
+        );
+        assert!(!no_sums.usable);
+        assert!(no_sums.unusable_reason.unwrap().contains("SHA256SUMS"));
+
+        // 资产 URL 未绑定 Tag（旧 Tag 资产）-> 丢弃后无可用 exe -> 不可用
+        let unbound = evaluate_manifest(
+            UpdateSource::GitHub,
+            manifest_with_assets(
+                "v0.3.0",
+                vec![
+                    manifest_asset("SHA256SUMS.txt", "https://github.com/qianxiaer/lite-office/releases/download/v0.3.0/SHA256SUMS.txt"),
+                    manifest_asset("lite-office.exe", "https://github.com/qianxiaer/lite-office/releases/download/v0.2.0/lite-office.exe"),
+                ],
+            ),
+            ParsedVersion(0, 3, 0, 0),
+        );
+        assert!(!unbound.usable);
+        assert!(unbound.portable.is_none() && unbound.installer.is_none());
+
+        // 跨源资产（Gitea 清单里塞 GitHub URL）-> 不可用
+        let cross = evaluate_manifest(
+            UpdateSource::Gitea,
+            manifest_with_assets(
+                "v0.3.0",
+                vec![
+                    manifest_asset("SHA256SUMS.txt", "https://git.askzhao.site/dl/personal/lite-office/v0.3.0/SHA256SUMS.txt"),
+                    manifest_asset("lite-office.exe", "https://github.com/qianxiaer/lite-office/releases/download/v0.3.0/lite-office.exe"),
+                ],
+            ),
+            ParsedVersion(0, 3, 0, 0),
+        );
+        assert!(!cross.usable);
+    }
+
+    #[test]
+    fn source_selection_prefers_usable_over_broken_higher() {
+        let cur = ParsedVersion(0, 1, 5, 0);
+        let gh = UpdateSource::GitHub;
+        let gt = UpdateSource::Gitea;
+        // 更高版本资产不完整不遮蔽另一源可用版本（两个方向都测）
+        assert_eq!(
+            select_candidate_index(&[(gh, ParsedVersion(0, 3, 0, 0), false), (gt, ParsedVersion(0, 2, 0, 0), true)], cur),
+            Ok(1)
+        );
+        assert_eq!(
+            select_candidate_index(&[(gh, ParsedVersion(0, 2, 0, 0), true), (gt, ParsedVersion(0, 3, 0, 0), false)], cur),
+            Ok(0)
+        );
+        // 两源都可用取高，同版本优先 GitHub
+        assert_eq!(
+            select_candidate_index(&[(gh, ParsedVersion(0, 2, 0, 0), true), (gt, ParsedVersion(0, 3, 0, 0), true)], cur),
+            Ok(1)
+        );
+        assert_eq!(
+            select_candidate_index(&[(gt, ParsedVersion(0, 2, 0, 0), true), (gh, ParsedVersion(0, 2, 0, 0), true)], cur),
+            Ok(1)
+        );
+        // 可用源不高于当前、但有资产不完整的更高版本 -> 报错不假报最新
+        assert!(select_candidate_index(
+            &[(gh, ParsedVersion(0, 1, 5, 0), true), (gt, ParsedVersion(0, 3, 0, 0), false)],
+            cur
+        )
+        .is_err());
+        // 无可用源且最高版本不高于当前 -> 照常返回（无需更新）
+        assert_eq!(
+            select_candidate_index(&[(gh, ParsedVersion(0, 1, 5, 0), false)], cur),
+            Ok(0)
+        );
+        // 无可用源且有更高版本 -> 报错
+        assert!(select_candidate_index(&[(gh, ParsedVersion(0, 3, 0, 0), false)], cur).is_err());
+        assert!(select_candidate_index(&[], cur).is_err());
+    }
+
+    #[test]
+    fn backend_asset_kind_from_name_only() {
+        assert_eq!(backend_asset_kind("lite-office.exe"), Ok("portable_exe"));
+        assert_eq!(backend_asset_kind("LiteOffice_0.2.0_x64-setup.exe"), Ok("installer"));
+        assert_eq!(backend_asset_kind("LiteOffice-installer.exe"), Ok("installer"));
+        assert!(backend_asset_kind("lite-office.zip").is_err());
+        assert!(backend_asset_kind("SHA256SUMS.txt").is_err());
+    }
+
+    fn test_session(created_at: Instant) -> StagedSession {
+        StagedSession {
+            id: "a".repeat(64),
+            staged_path: PathBuf::from("/tmp/lite-office-update-test.tmp"),
+            target_version: ParsedVersion(0, 2, 0, 0),
+            asset_name: "lite-office.exe".to_string(),
+            asset_kind: "portable_exe".to_string(),
+            sha256: "0".repeat(64),
+            size: 1024,
+            created_at,
+        }
+    }
+
+    #[test]
+    fn session_id_random_and_unpredictable_shape() {
+        let a = new_session_id().unwrap();
+        let b = new_session_id().unwrap();
+        assert_eq!(a.len(), 64);
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+        assert!(session_id_matches(&a, &a));
+        assert!(!session_id_matches(&a, &b));
+        assert!(!session_id_matches(&a, &a[..63]));
+    }
+
+    #[test]
+    fn session_validation_expiry_mismatch_and_kind() {
+        let cur = ParsedVersion(0, 1, 5, 0);
+        let now = Instant::now();
+        let session = test_session(now);
+        assert_eq!(
+            validate_staged_session(&session, &session.id.clone(), cur, now),
+            Ok(())
+        );
+        // ID 不匹配
+        assert_eq!(
+            validate_staged_session(&session, &"b".repeat(64), cur, now),
+            Err(SessionRejection::Mismatch)
+        );
+        // 过期（恰在 TTL 内有效，超过即过期）
+        assert!(!session_is_expired(now, now + SESSION_TTL, SESSION_TTL));
+        assert!(session_is_expired(
+            now,
+            now + SESSION_TTL + Duration::from_secs(1),
+            SESSION_TTL
+        ));
+        assert_eq!(
+            validate_staged_session(
+                &session,
+                &session.id.clone(),
+                cur,
+                now + SESSION_TTL + Duration::from_secs(1)
+            ),
+            Err(SessionRejection::Expired)
+        );
+        // 会话内资产类型与资产名后端判定不一致（安装包伪装便携版）-> 拒绝
+        let mut forged = test_session(now);
+        forged.asset_name = "LiteOffice_0.2.0_x64-setup.exe".to_string();
+        assert!(matches!(
+            validate_staged_session(&forged, &forged.id.clone(), cur, now),
+            Err(SessionRejection::Invalid(_))
+        ));
+        // 降级/同版本 -> 拒绝
+        let mut downgrade = test_session(now);
+        downgrade.target_version = cur;
+        assert!(matches!(
+            validate_staged_session(&downgrade, &downgrade.id.clone(), cur, now),
+            Err(SessionRejection::Invalid(_))
+        ));
     }
 
     #[test]
