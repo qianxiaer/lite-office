@@ -133,12 +133,17 @@ export interface PptRun {
   italic: boolean;
   font_size?: number | null;
   color?: string | null;
+  latin_font?: string | null;
+  east_asian_font?: string | null;
 }
 
 export interface PptParagraph {
   runs: PptRun[];
   align?: string | null;
   level: number;
+  line_spacing?: number | null;
+  space_before_pt?: number | null;
+  space_after_pt?: number | null;
 }
 
 export interface PptShape {
@@ -151,6 +156,12 @@ export interface PptShape {
   image_data_uri?: string | null;
   table_rows: string[][];
   fill_color?: string | null;
+  wrap_none?: boolean;
+  anchor?: string | null;
+  inset_l?: number;
+  inset_t?: number;
+  inset_r?: number;
+  inset_b?: number;
 }
 
 export interface PptSlide {

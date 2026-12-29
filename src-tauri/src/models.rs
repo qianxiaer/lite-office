@@ -11,7 +11,7 @@ pub struct CellStyle {
     #[serde(default)]
     pub font_size: Option<f64>,
     #[serde(default)]
-    pub color: Option<String>,    // "#RRGGBB"
+    pub color: Option<String>, // "#RRGGBB"
     #[serde(default)]
     pub bg_color: Option<String>, // "#RRGGBB"
 }
@@ -239,7 +239,7 @@ pub struct MarkdownDocumentData {
     pub path: Option<String>,
     pub file_name: String,
     pub content: String,
-    pub encoding: String,    // "UTF-8" | "UTF-8 BOM" | "GBK" | "UTF-16LE" | "UTF-16BE"
+    pub encoding: String, // "UTF-8" | "UTF-8 BOM" | "GBK" | "UTF-16LE" | "UTF-16BE"
     pub line_ending: String, // "CRLF" | "LF"
     #[serde(default)]
     pub file_modified_ms: Option<u64>,
@@ -351,6 +351,12 @@ pub struct PptRun {
     /// "#RRGGBB" when the run declares a solid color.
     #[serde(default)]
     pub color: Option<String>,
+    /// Latin typeface (a:latin), theme tokens already resolved.
+    #[serde(default)]
+    pub latin_font: Option<String>,
+    /// East Asian typeface (a:ea) — what Chinese text actually uses.
+    #[serde(default)]
+    pub east_asian_font: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -361,6 +367,15 @@ pub struct PptParagraph {
     pub align: Option<String>,
     #[serde(default)]
     pub level: u32,
+    /// Line spacing multiple (a:lnSpc/spcPct, normAutofit reduction
+    /// already applied); None = single spacing.
+    #[serde(default)]
+    pub line_spacing: Option<f64>,
+    /// Space before/after in points (a:spcBef/a:spcAft).
+    #[serde(default)]
+    pub space_before_pt: Option<f64>,
+    #[serde(default)]
+    pub space_after_pt: Option<f64>,
 }
 
 /// One positioned element on a slide. Coordinates are fractions of the
@@ -384,6 +399,22 @@ pub struct PptShape {
     /// Solid fill "#RRGGBB" when declared on the shape.
     #[serde(default)]
     pub fill_color: Option<String>,
+    /// a:bodyPr wrap="none": text does not wrap inside the box.
+    #[serde(default)]
+    pub wrap_none: bool,
+    /// a:bodyPr anchor: "top" | "middle" | "bottom".
+    #[serde(default)]
+    pub anchor: Option<String>,
+    /// Text insets as slide fractions (l/r of slide width, t/b of
+    /// slide height) from a:bodyPr lIns/tIns/rIns/bIns.
+    #[serde(default)]
+    pub inset_l: f64,
+    #[serde(default)]
+    pub inset_t: f64,
+    #[serde(default)]
+    pub inset_r: f64,
+    #[serde(default)]
+    pub inset_b: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -56,27 +56,131 @@ function shapeStyle(shape: PptShape): Record<string, string> {
     width: `${clampFrac(shape.w, 0, 3) * 100}%`,
     height: `${clampFrac(shape.h, 0, 3) * 100}%`,
     background: shape.fill_color || "transparent",
+    // Text may legitimately overflow its frame (wrap="none", autofit
+    // frames); the slide itself clips. Images/tables stay clipped.
+    overflow: shape.kind === "text" ? "visible" : "hidden",
   };
 }
 
-/** Run font size (pt on the original slide) in slide-relative units. */
-function runStyle(run: { bold: boolean; italic: boolean; font_size?: number | null; color?: string | null }): Record<string, string> {
+/**
+ * Text frame layout from a:bodyPr: insets as padding (cqw so print
+ * scales too; vertical insets are slide-height fractions, converted
+ * through the slide ratio) and anchor as vertical justification.
+ */
+function textStyle(shape: PptShape): Record<string, string> {
+  const insetX = (v?: number | null) => `${clampFrac(v ?? 0, 0, 0.25) * 100}cqw`;
+  const insetY = (v?: number | null) =>
+    `${((clampFrac(v ?? 0, 0, 0.25) / slideRatio.value) * 100).toFixed(4)}cqw`;
+  return {
+    paddingLeft: insetX(shape.inset_l),
+    paddingRight: insetX(shape.inset_r),
+    paddingTop: insetY(shape.inset_t),
+    paddingBottom: insetY(shape.inset_b),
+    justifyContent:
+      shape.anchor === "middle"
+        ? "center"
+        : shape.anchor === "bottom"
+          ? "flex-end"
+          : "flex-start",
+  };
+}
+
+/** Known typefaces expanded to local aliases + generic family, so a
+ * deck asking for 宋体/SimSun actually renders serif on machines
+ * where only one of the names exists. */
+const FONT_ALIASES: Record<string, string[]> = {
+  simsun: ["SimSun", "宋体", "NSimSun", "新宋体", "STSong", "华文宋体"],
+  宋体: ["SimSun", "宋体", "NSimSun", "新宋体", "STSong", "华文宋体"],
+  nsimsun: ["NSimSun", "新宋体", "SimSun", "宋体", "STSong"],
+  新宋体: ["NSimSun", "新宋体", "SimSun", "宋体", "STSong"],
+  simhei: ["SimHei", "黑体", "STHeiti", "华文黑体"],
+  黑体: ["SimHei", "黑体", "STHeiti", "华文黑体"],
+  "microsoft yahei": ["Microsoft YaHei", "微软雅黑", "DengXian", "等线"],
+  微软雅黑: ["Microsoft YaHei", "微软雅黑", "DengXian", "等线"],
+  dengxian: ["DengXian", "等线", "Microsoft YaHei", "微软雅黑"],
+  等线: ["DengXian", "等线", "Microsoft YaHei", "微软雅黑"],
+  kaiti: ["KaiTi", "楷体", "STKaiti", "华文楷体"],
+  楷体: ["KaiTi", "楷体", "STKaiti", "华文楷体"],
+  fangsong: ["FangSong", "仿宋", "STFangsong", "华文仿宋"],
+  仿宋: ["FangSong", "仿宋", "STFangsong", "华文仿宋"],
+};
+const SERIF_FONTS = new Set([
+  "simsun", "宋体", "nsimsun", "新宋体", "stsong", "华文宋体",
+  "kaiti", "楷体", "stkaiti", "华文楷体",
+  "fangsong", "仿宋", "stfangsong", "华文仿宋",
+  "times new roman", "times", "georgia", "garamond", "cambria",
+  "book antiqua", "palatino linotype", "century schoolbook",
+]);
+
+function fontFamilyStack(
+  latin?: string | null,
+  eastAsian?: string | null
+): string {
+  const names: string[] = [];
+  let serif = false;
+  for (const raw of [latin, eastAsian]) {
+    const name = (raw || "").trim().replace(/["';{}<>\\]/g, "");
+    if (!name) continue;
+    const key = name.toLowerCase();
+    if (SERIF_FONTS.has(key)) serif = true;
+    for (const alias of FONT_ALIASES[key] || [name]) {
+      if (!names.includes(alias)) names.push(alias);
+    }
+  }
+  if (names.length === 0) return "inherit";
+  const quoted = names.map((n) => `"${n}"`).join(", ");
+  return `${quoted}, ${serif ? "serif" : "sans-serif"}`;
+}
+
+/** Run font size (pt on the original slide) in slide-relative units.
+ * Latin typeface first, East Asian second: the browser falls back
+ * per glyph, so Chinese text uses the ea font (e.g. SimSun). */
+function runStyle(run: {
+  bold: boolean;
+  italic: boolean;
+  font_size?: number | null;
+  color?: string | null;
+  latin_font?: string | null;
+  east_asian_font?: string | null;
+}): Record<string, string> {
   return {
     fontWeight: run.bold ? "700" : "400",
     fontStyle: run.italic ? "italic" : "normal",
     fontSize: fontCqw(run.font_size ?? 18),
     color: run.color || "inherit",
+    fontFamily: fontFamilyStack(run.latin_font, run.east_asian_font),
   };
 }
 
-function paraStyle(para: { align?: string | null; level: number }): Record<string, string> {
+function paraStyle(
+  shape: PptShape,
+  para: {
+    align?: string | null;
+    level: number;
+    line_spacing?: number | null;
+    space_before_pt?: number | null;
+    space_after_pt?: number | null;
+  }
+): Record<string, string> {
   const level = Number.isFinite(para.level) ? Math.min(Math.max(para.level, 0), 8) : 0;
+  const spacing = para.line_spacing;
   return {
     textAlign: para.align || "left",
     // Indent in cqw too (1.2em at the 18pt base size), not fixed px.
     paddingLeft: `calc(${fontCqw(18)} * ${level * 1.2})`,
     // Base size so paragraph margins (em) scale with the slide.
     fontSize: fontCqw(18),
+    // Declared line spacing (autofit reduction already applied by
+    // the backend); single spacing in PowerPoint is ~1.2, not 1.35.
+    lineHeight:
+      spacing && Number.isFinite(spacing)
+        ? String(Math.min(Math.max(spacing, 0.5), 3))
+        : "1.2",
+    marginTop: para.space_before_pt ? fontCqw(para.space_before_pt) : "0",
+    marginBottom: para.space_after_pt ? fontCqw(para.space_after_pt) : "0",
+    // wrap="none" frames must not wrap; the backend shrinks such
+    // lines to fit instead of letting them clip at the slide edge.
+    whiteSpace: shape.wrap_none ? "nowrap" : "pre-wrap",
   };
 }
 
@@ -215,11 +319,11 @@ function onKeydown(e: KeyboardEvent) {
                   </tr>
                 </tbody>
               </table>
-              <div v-else class="ppt-shape-text">
+              <div v-else class="ppt-shape-text" :style="textStyle(shape)">
                 <p
                   v-for="(para, pIdx) in shape.paragraphs"
                   :key="pIdx"
-                  :style="paraStyle(para)"
+                  :style="paraStyle(shape, para)"
                 >
                   <span v-for="(run, rIdx) in para.runs" :key="rIdx" :style="runStyle(run)">{{
                     run.text
@@ -266,11 +370,11 @@ function onKeydown(e: KeyboardEvent) {
               </tr>
             </tbody>
           </table>
-          <div v-else class="ppt-shape-text">
+          <div v-else class="ppt-shape-text" :style="textStyle(shape)">
             <p
               v-for="(para, pIdx) in shape.paragraphs"
               :key="pIdx"
-              :style="paraStyle(para)"
+              :style="paraStyle(shape, para)"
             >
               <span v-for="(run, rIdx) in para.runs" :key="rIdx" :style="runStyle(run)">{{
                 run.text
@@ -385,7 +489,12 @@ function onKeydown(e: KeyboardEvent) {
 }
 .ppt-shape {
   position: absolute;
-  overflow: hidden;
+}
+.ppt-shape-text {
+  height: 100%;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
 }
 .ppt-shape-img {
   width: 100%;
@@ -393,8 +502,8 @@ function onKeydown(e: KeyboardEvent) {
   object-fit: contain;
 }
 .ppt-shape-text p {
-  margin: 0 0 0.35em;
-  line-height: 1.35;
+  margin: 0;
+  line-height: 1.2;
   white-space: pre-wrap;
   word-break: break-word;
 }

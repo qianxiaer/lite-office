@@ -3,9 +3,10 @@
 //! .pptx is parsed natively: the OOXML package is validated with the same
 //! caps as .docx (entry count, uncompressed sizes, traversal names), then
 //! slide XML is reduced to positioned shapes (text paragraphs with run
-//! styling, pictures as data URIs, tables as cell text). Layout masters,
-//! themes, animations and SmartArt are intentionally not reproduced; the
-//! frontend renders an approximation and says so.
+//! styling, pictures as data URIs, tables as cell text). Theme fonts,
+//! bodyPr wrap/anchor/insets, normAutofit scaling and group transforms
+//! are honored; layout masters, animations and SmartArt are not
+//! reproduced. The frontend renders an approximation and says so.
 //!
 //! Legacy .ppt (OLE2 binary) has no safe pure-Rust parser here, so it goes
 //! through the same conversion path as .doc: LibreOffice with a
@@ -288,6 +289,144 @@ fn parse_presentation(
     Ok((width, height, slide_parts, warnings))
 }
 
+/// Run properties that can come from rPr itself or be inherited from
+/// pPr/defRPr, endParaRPr or txBody/lstStyle level defaults.
+#[derive(Default, Clone)]
+struct RunDefaults {
+    font_size: Option<f64>,
+    bold: Option<bool>,
+    italic: Option<bool>,
+    color: Option<String>,
+    latin_font: Option<String>,
+    east_asian_font: Option<String>,
+}
+
+#[derive(Default, Clone)]
+struct ParaDefaults {
+    run: RunDefaults,
+    align: Option<String>,
+    line_spacing: Option<f64>,
+    line_spacing_pt: Option<f64>,
+    space_before_pt: Option<f64>,
+    space_after_pt: Option<f64>,
+}
+
+/// a:bodyPr: wrap mode, vertical anchor, text insets and the
+/// normAutofit reduction PowerPoint already computed for this frame.
+/// Ignoring fontScale renders autofit text at full size, which is how
+/// a fitted one-line title ends up clipped at both slide edges.
+#[derive(Clone)]
+struct BodyProps {
+    wrap_none: bool,
+    anchor: Option<String>,
+    inset_l: i64,
+    inset_t: i64,
+    inset_r: i64,
+    inset_b: i64,
+    font_scale: f64,
+    ln_spc_reduction: f64,
+    norm_autofit: bool,
+}
+
+impl Default for BodyProps {
+    fn default() -> Self {
+        // DrawingML default insets: 0.1" left/right, 0.05" top/bottom.
+        Self {
+            wrap_none: false,
+            anchor: None,
+            inset_l: 91_440,
+            inset_t: 45_720,
+            inset_r: 91_440,
+            inset_b: 45_720,
+            font_scale: 1.0,
+            ln_spc_reduction: 0.0,
+            norm_autofit: false,
+        }
+    }
+}
+
+/// Theme font scheme (ppt/theme/theme1.xml) for resolving +mj-ea /
+/// +mn-lt style typeface tokens. Without this, decks that rely on the
+/// theme (most of them) lose their East Asian font entirely.
+#[derive(Default, Clone)]
+struct ThemeFonts {
+    major_latin: Option<String>,
+    major_ea: Option<String>,
+    minor_latin: Option<String>,
+    minor_ea: Option<String>,
+}
+
+impl ThemeFonts {
+    fn resolve(&self, typeface: &str) -> Option<String> {
+        match typeface {
+            "+mj-lt" => self.major_latin.clone(),
+            "+mj-ea" | "+mj-cs" => self.major_ea.clone(),
+            "+mn-lt" => self.minor_latin.clone(),
+            "+mn-ea" | "+mn-cs" => self.minor_ea.clone(),
+            other => sanitize_typeface(other),
+        }
+    }
+}
+
+/// Typeface names go into a CSS font-family stack on the frontend;
+/// keep only plausible font-name characters.
+fn sanitize_typeface(raw: &str) -> Option<String> {
+    let name = raw.trim();
+    if name.is_empty() || name.chars().count() > 64 {
+        return None;
+    }
+    if name.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '"' | '\'' | ';' | '{' | '}' | '<' | '>' | '(' | ')' | '\\'
+            )
+    }) {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+fn parse_theme_fonts(xml: &[u8]) -> ThemeFonts {
+    let mut theme = ThemeFonts::default();
+    let mut reader = Reader::from_reader(xml);
+    reader.config_mut().trim_text(true);
+    let mut section: Option<&'static str> = None;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => match e.name().local_name().as_ref() {
+                b"majorFont" => section = Some("major"),
+                b"minorFont" => section = Some("minor"),
+                b"latin" | b"ea" => {
+                    if let (Some(sec), Some(face)) = (
+                        section,
+                        attr(&e, b"typeface").and_then(|v| sanitize_typeface(&v)),
+                    ) {
+                        let slot = match (sec, e.name().local_name().as_ref()) {
+                            ("major", b"latin") => &mut theme.major_latin,
+                            ("major", _) => &mut theme.major_ea,
+                            ("minor", b"latin") => &mut theme.minor_latin,
+                            _ => &mut theme.minor_ea,
+                        };
+                        if slot.is_none() {
+                            *slot = Some(face);
+                        }
+                    }
+                }
+                _ => {}
+            },
+            Ok(Event::End(e)) => {
+                if matches!(e.name().local_name().as_ref(), b"majorFont" | b"minorFont") {
+                    section = None;
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    theme
+}
+
 #[derive(Default)]
 struct ShapeBuilder {
     x: i64,
@@ -295,6 +434,16 @@ struct ShapeBuilder {
     w: i64,
     h: i64,
     has_xfrm: bool,
+    /// Group shape (p:grpSp): children use chOff/chExt child space and
+    /// must be mapped through off/ext, font sizes scaled likewise.
+    is_group: bool,
+    ch_x: i64,
+    ch_y: i64,
+    ch_w: i64,
+    ch_h: i64,
+    has_ch: bool,
+    body: BodyProps,
+    lst_defaults: HashMap<u32, ParaDefaults>,
     paragraphs: Vec<PptParagraph>,
     image_rid: Option<String>,
     table_rows: Vec<Vec<String>>,
@@ -352,6 +501,62 @@ fn apply_ext(top: &mut ShapeBuilder, e: &BytesStart) {
     }
 }
 
+fn apply_ch_off(top: &mut ShapeBuilder, e: &BytesStart) {
+    top.ch_x = clamp_coord(attr(e, b"x").and_then(|v| v.parse().ok()).unwrap_or(0));
+    top.ch_y = clamp_coord(attr(e, b"y").and_then(|v| v.parse().ok()).unwrap_or(0));
+}
+
+fn apply_ch_ext(top: &mut ShapeBuilder, e: &BytesStart) {
+    top.ch_w = attr(e, b"cx")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0)
+        .clamp(0, MAX_COORD_EMU);
+    top.ch_h = attr(e, b"cy")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0)
+        .clamp(0, MAX_COORD_EMU);
+    top.has_ch = top.ch_w > 0 && top.ch_h > 0;
+}
+
+fn apply_body_pr(top: &mut ShapeBuilder, e: &BytesStart) {
+    let body = &mut top.body;
+    body.wrap_none = attr(e, b"wrap").as_deref() == Some("none");
+    body.anchor = match attr(e, b"anchor").as_deref() {
+        Some("ctr") => Some("middle".to_string()),
+        Some("b") => Some("bottom".to_string()),
+        Some("t") => Some("top".to_string()),
+        _ => None,
+    };
+    let inset = |name: &[u8], cur: i64| {
+        attr(e, name)
+            .and_then(|v| v.parse::<i64>().ok())
+            .map(|v| v.clamp(0, MAX_COORD_EMU))
+            .unwrap_or(cur)
+    };
+    body.inset_l = inset(b"lIns", body.inset_l);
+    body.inset_t = inset(b"tIns", body.inset_t);
+    body.inset_r = inset(b"rIns", body.inset_r);
+    body.inset_b = inset(b"bIns", body.inset_b);
+}
+
+fn apply_norm_autofit(top: &mut ShapeBuilder, e: &BytesStart) {
+    // fontScale / lnSpcReduction are in 1000ths of a percent:
+    // 100000 = 100%, 70000 = text already shrunk to 70% by PowerPoint.
+    let pct = |name: &[u8]| {
+        attr(e, name)
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v / 100_000.0)
+    };
+    top.body.norm_autofit = true;
+    if let Some(scale) = pct(b"fontScale") {
+        top.body.font_scale = scale.clamp(0.1, 1.0);
+    }
+    if let Some(reduction) = pct(b"lnSpcReduction") {
+        top.body.ln_spc_reduction = reduction.clamp(0.0, 0.9);
+    }
+}
+
 fn apply_blip(top: &mut ShapeBuilder, e: &BytesStart) {
     let rid = e
         .attributes()
@@ -363,14 +568,63 @@ fn apply_blip(top: &mut ShapeBuilder, e: &BytesStart) {
     }
 }
 
-fn apply_rpr(run: &mut PptRun, e: &BytesStart) {
-    run.bold = attr(e, b"b").as_deref() == Some("1");
-    run.italic = attr(e, b"i").as_deref() == Some("1");
-    // sz is in hundredths of a point; clamp instead of trusting it.
-    run.font_size = attr(e, b"sz")
-        .and_then(|v| v.parse::<f64>().ok())
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .map(|v| (v / 100.0).clamp(MIN_FONT_PT, MAX_FONT_PT));
+/// rPr/defRPr/endParaRPr attributes. Only attributes actually present
+/// are recorded, so inheritance can tell "explicitly off" from absent.
+fn parse_rpr_attrs(e: &BytesStart) -> RunDefaults {
+    let flag = |name: &[u8]| match attr(e, name).as_deref() {
+        Some("1") | Some("true") => Some(true),
+        Some("0") | Some("false") => Some(false),
+        _ => None,
+    };
+    RunDefaults {
+        // sz is in hundredths of a point; clamp instead of trusting it.
+        font_size: attr(e, b"sz")
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| (v / 100.0).clamp(MIN_FONT_PT, MAX_FONT_PT)),
+        bold: flag(b"b"),
+        italic: flag(b"i"),
+        ..Default::default()
+    }
+}
+
+fn merge_run_defaults(dst: &mut RunDefaults, src: RunDefaults) {
+    if src.font_size.is_some() {
+        dst.font_size = src.font_size;
+    }
+    if src.bold.is_some() {
+        dst.bold = src.bold;
+    }
+    if src.italic.is_some() {
+        dst.italic = src.italic;
+    }
+}
+
+/// Fill a run's missing properties from inherited defaults (first
+/// source that declares each property wins, caller orders sources).
+fn inherit_run(run: &mut PptRun, defaults: &RunDefaults, bold_set: bool, italic_set: bool) {
+    if run.font_size.is_none() {
+        run.font_size = defaults.font_size;
+    }
+    if run.color.is_none() {
+        run.color = defaults.color.clone();
+    }
+    if run.latin_font.is_none() {
+        run.latin_font = defaults.latin_font.clone();
+    }
+    if run.east_asian_font.is_none() {
+        run.east_asian_font = defaults.east_asian_font.clone();
+    }
+    if !bold_set {
+        if let Some(b) = defaults.bold {
+            run.bold = b;
+        }
+    }
+    if !italic_set {
+        if let Some(i) = defaults.italic {
+            run.italic = i;
+        }
+    }
 }
 
 fn apply_ppr(para: &mut PptParagraph, e: &BytesStart) {
@@ -378,20 +632,41 @@ fn apply_ppr(para: &mut PptParagraph, e: &BytesStart) {
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(0)
         .min(MAX_PARA_LEVEL);
-    para.align = attr(e, b"algn").map(|a| match a.as_str() {
-        "ctr" => "center".to_string(),
-        "r" => "right".to_string(),
-        "just" => "justify".to_string(),
-        _ => "left".to_string(),
-    });
+    if let Some(a) = attr(e, b"algn") {
+        para.align = Some(match a.as_str() {
+            "ctr" => "center".to_string(),
+            "r" => "right".to_string(),
+            "just" => "justify".to_string(),
+            _ => "left".to_string(),
+        });
+    }
 }
 
-/// Parse one slide XML into shapes. Group shapes (p:grpSp) are flattened:
-/// child offsets are used as-is (group transform not applied), which keeps
-/// text visible even when exact placement drifts.
+/// Which properties element latin/ea/srgbClr children currently
+/// belong to.
+#[derive(Clone, Copy, PartialEq)]
+enum RprTarget {
+    Run,
+    ParaDef,
+    EndPara,
+    Lst,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SpacingTarget {
+    Line,
+    Before,
+    After,
+}
+
+/// Parse one slide XML into shapes. Group shapes (p:grpSp) are
+/// flattened through their chOff/chExt -> off/ext transform (child
+/// geometry and font sizes scaled), bodyPr wrap/anchor/insets and
+/// normAutofit are recorded, and run fonts resolve latin/ea typefaces
+/// (theme tokens included) with defRPr/lstStyle inheritance.
 /// mc:AlternateContent renders only its mc:Choice branch; the mc:Fallback
 /// duplicate is skipped so shapes do not render twice.
-fn parse_slide_xml(xml: &[u8]) -> (Vec<ShapeBuilder>, ParseIssues) {
+fn parse_slide_xml(xml: &[u8], theme: &ThemeFonts) -> (Vec<ShapeBuilder>, ParseIssues) {
     let mut shapes: Vec<ShapeBuilder> = Vec::new();
     let mut issues = ParseIssues::default();
     let mut reader = Reader::from_reader(xml);
@@ -413,6 +688,16 @@ fn parse_slide_xml(xml: &[u8]) -> (Vec<ShapeBuilder>, ParseIssues) {
     // depth at which a Fallback subtree being skipped started.
     let mut alt_content_depth = 0usize;
     let mut skip_fallback_depth: Option<usize> = None;
+    // bodyPr / lstStyle / paragraph-default contexts.
+    let mut in_body_pr = 0usize;
+    let mut in_lst_style = 0usize;
+    let mut lst_level: Option<u32> = None;
+    let mut rpr_target: Option<RprTarget> = None;
+    let mut spacing_target: Option<SpacingTarget> = None;
+    let mut cur_para_def = ParaDefaults::default();
+    let mut cur_end_para = RunDefaults::default();
+    let mut cur_run_bold_set = false;
+    let mut cur_run_italic_set = false;
 
     // <a:br/> is a line break inside a paragraph; keep it as '\n' (the
     // frontend renders run text with pre-wrap).
@@ -433,9 +718,96 @@ fn parse_slide_xml(xml: &[u8]) -> (Vec<ShapeBuilder>, ParseIssues) {
                     italic: false,
                     font_size: None,
                     color: None,
+                    latin_font: None,
+                    east_asian_font: None,
                 });
             }
         };
+    }
+
+    // latin/ea typeface and lnSpc/spcBef/spcAft values appear as both
+    // Start and Empty events; macros keep one copy of the routing.
+    macro_rules! apply_typeface {
+        ($e:expr, $local:ident) => {{
+            if let Some(face) = attr(&$e, b"typeface").and_then(|v| theme.resolve(&v)) {
+                let is_latin = $local.as_slice() == b"latin";
+                match rpr_target {
+                    Some(RprTarget::Run) => {
+                        if let Some(run) = cur_run.as_mut() {
+                            if is_latin {
+                                run.latin_font = Some(face);
+                            } else {
+                                run.east_asian_font = Some(face);
+                            }
+                        }
+                    }
+                    Some(RprTarget::ParaDef) => {
+                        if is_latin {
+                            cur_para_def.run.latin_font = Some(face);
+                        } else {
+                            cur_para_def.run.east_asian_font = Some(face);
+                        }
+                    }
+                    Some(RprTarget::EndPara) => {
+                        if is_latin {
+                            cur_end_para.latin_font = Some(face);
+                        } else {
+                            cur_end_para.east_asian_font = Some(face);
+                        }
+                    }
+                    Some(RprTarget::Lst) => {
+                        if let (Some(top), Some(level)) = (stack.last_mut(), lst_level) {
+                            let run = &mut top.lst_defaults.entry(level).or_default().run;
+                            if is_latin {
+                                run.latin_font = Some(face);
+                            } else {
+                                run.east_asian_font = Some(face);
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }};
+    }
+    macro_rules! apply_spacing {
+        ($e:expr, $local:ident) => {{
+            if let (Some(target), Some(val)) = (
+                spacing_target,
+                attr(&$e, b"val").and_then(|v| v.parse::<f64>().ok()),
+            ) {
+                let is_pct = $local.as_slice() == b"spcPct";
+                // Resolve into the lstStyle level defaults
+                // or the current paragraph defaults.
+                let defaults: Option<&mut ParaDefaults> = if in_lst_style > 0 {
+                    match (stack.last_mut(), lst_level) {
+                        (Some(top), Some(level)) => {
+                            Some(top.lst_defaults.entry(level).or_default())
+                        }
+                        _ => None,
+                    }
+                } else {
+                    Some(&mut cur_para_def)
+                };
+                if let Some(d) = defaults {
+                    match (target, is_pct) {
+                        (SpacingTarget::Line, true) => {
+                            d.line_spacing = Some((val / 100_000.0).clamp(0.5, 3.0))
+                        }
+                        (SpacingTarget::Line, false) => {
+                            d.line_spacing_pt = Some((val / 100.0).clamp(1.0, 400.0))
+                        }
+                        (SpacingTarget::Before, false) => {
+                            d.space_before_pt = Some((val / 100.0).clamp(0.0, 200.0))
+                        }
+                        (SpacingTarget::After, false) => {
+                            d.space_after_pt = Some((val / 100.0).clamp(0.0, 200.0))
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }};
     }
 
     loop {
@@ -455,6 +827,65 @@ fn parse_slide_xml(xml: &[u8]) -> (Vec<ShapeBuilder>, ParseIssues) {
                     b"sp" | b"pic" | b"graphicFrame" | b"cxnSp" => {
                         stack.push(ShapeBuilder::default());
                     }
+                    b"grpSp" => {
+                        stack.push(ShapeBuilder {
+                            is_group: true,
+                            ..Default::default()
+                        });
+                    }
+                    b"chOff" => {
+                        if let Some(top) = stack.last_mut() {
+                            apply_ch_off(top, &e);
+                        }
+                    }
+                    b"chExt" => {
+                        if let Some(top) = stack.last_mut() {
+                            apply_ch_ext(top, &e);
+                        }
+                    }
+                    b"bodyPr" if in_txbody > 0 => {
+                        in_body_pr += 1;
+                        if let Some(top) = stack.last_mut() {
+                            apply_body_pr(top, &e);
+                        }
+                    }
+                    b"normAutofit" if in_body_pr > 0 => {
+                        if let Some(top) = stack.last_mut() {
+                            apply_norm_autofit(top, &e);
+                        }
+                    }
+                    b"spAutoFit" | b"noAutofit" if in_body_pr > 0 => {
+                        if let Some(top) = stack.last_mut() {
+                            top.body.norm_autofit = false;
+                            top.body.font_scale = 1.0;
+                            top.body.ln_spc_reduction = 0.0;
+                        }
+                    }
+                    b"lstStyle" if in_txbody > 0 => in_lst_style += 1,
+                    b"defRPr" if in_txbody > 0 => {
+                        let attrs = parse_rpr_attrs(&e);
+                        if in_lst_style > 0 {
+                            rpr_target = Some(RprTarget::Lst);
+                            if let (Some(top), Some(level)) = (stack.last_mut(), lst_level) {
+                                merge_run_defaults(
+                                    &mut top.lst_defaults.entry(level).or_default().run,
+                                    attrs,
+                                );
+                            }
+                        } else {
+                            rpr_target = Some(RprTarget::ParaDef);
+                            merge_run_defaults(&mut cur_para_def.run, attrs);
+                        }
+                    }
+                    b"endParaRPr" if in_txbody > 0 => {
+                        rpr_target = Some(RprTarget::EndPara);
+                        merge_run_defaults(&mut cur_end_para, parse_rpr_attrs(&e));
+                    }
+                    b"latin" | b"ea" if in_txbody > 0 => apply_typeface!(e, local),
+                    b"lnSpc" if in_txbody > 0 => spacing_target = Some(SpacingTarget::Line),
+                    b"spcBef" if in_txbody > 0 => spacing_target = Some(SpacingTarget::Before),
+                    b"spcAft" if in_txbody > 0 => spacing_target = Some(SpacingTarget::After),
+                    b"spcPct" | b"spcPts" if in_txbody > 0 => apply_spacing!(e, local),
                     b"ph" => {
                         if let Some(top) = stack.last_mut() {
                             top.placeholder_type =
@@ -482,7 +913,34 @@ fn parse_slide_xml(xml: &[u8]) -> (Vec<ShapeBuilder>, ParseIssues) {
                         }
                     }
                     b"srgbClr" => {
-                        if let Some(run) = cur_run.as_mut() {
+                        if matches!(
+                            rpr_target,
+                            Some(RprTarget::ParaDef | RprTarget::EndPara | RprTarget::Lst)
+                        ) {
+                            let color = srgb_color(&e);
+                            match rpr_target {
+                                Some(RprTarget::ParaDef) => {
+                                    if cur_para_def.run.color.is_none() {
+                                        cur_para_def.run.color = color;
+                                    }
+                                }
+                                Some(RprTarget::EndPara) => {
+                                    if cur_end_para.color.is_none() {
+                                        cur_end_para.color = color;
+                                    }
+                                }
+                                _ => {
+                                    if let (Some(top), Some(level)) = (stack.last_mut(), lst_level)
+                                    {
+                                        let run =
+                                            &mut top.lst_defaults.entry(level).or_default().run;
+                                        if run.color.is_none() {
+                                            run.color = color;
+                                        }
+                                    }
+                                }
+                            }
+                        } else if let Some(run) = cur_run.as_mut() {
                             if run.color.is_none() {
                                 run.color = srgb_color(&e);
                             }
@@ -495,14 +953,39 @@ fn parse_slide_xml(xml: &[u8]) -> (Vec<ShapeBuilder>, ParseIssues) {
                         }
                     }
                     b"txBody" => in_txbody += 1,
+                    _ if in_lst_style > 0
+                        && local.len() == 7
+                        && local.starts_with(b"lvl")
+                        && local.ends_with(b"pPr") =>
+                    {
+                        lst_level = local[3]
+                            .checked_sub(b'1')
+                            .map(|n| (n as u32).min(MAX_PARA_LEVEL));
+                        if let (Some(top), Some(level)) = (stack.last_mut(), lst_level) {
+                            let entry = top.lst_defaults.entry(level).or_default();
+                            if let Some(a) = attr(&e, b"algn") {
+                                entry.align = Some(match a.as_str() {
+                                    "ctr" => "center".to_string(),
+                                    "r" => "right".to_string(),
+                                    "just" => "justify".to_string(),
+                                    _ => "left".to_string(),
+                                });
+                            }
+                        }
+                    }
                     b"tbl" => in_table += 1,
                     b"tr" if in_table > 0 => cur_row = Vec::new(),
                     b"tc" if in_table > 0 => cur_cell = Some(String::new()),
-                    b"p" if in_txbody > 0 => {
+                    b"p" if in_txbody > 0 && in_lst_style == 0 => {
+                        cur_para_def = ParaDefaults::default();
+                        cur_end_para = RunDefaults::default();
                         cur_para = Some(PptParagraph {
                             runs: Vec::new(),
                             align: None,
                             level: 0,
+                            line_spacing: None,
+                            space_before_pt: None,
+                            space_after_pt: None,
                         });
                     }
                     b"pPr" if in_txbody > 0 => {
@@ -511,17 +994,27 @@ fn parse_slide_xml(xml: &[u8]) -> (Vec<ShapeBuilder>, ParseIssues) {
                         }
                     }
                     b"r" if in_txbody > 0 => {
+                        cur_run_bold_set = false;
+                        cur_run_italic_set = false;
                         cur_run = Some(PptRun {
                             text: String::new(),
                             bold: false,
                             italic: false,
                             font_size: None,
                             color: None,
+                            latin_font: None,
+                            east_asian_font: None,
                         });
                     }
                     b"rPr" if in_txbody > 0 => {
+                        rpr_target = Some(RprTarget::Run);
+                        let attrs = parse_rpr_attrs(&e);
+                        cur_run_bold_set = attrs.bold.is_some();
+                        cur_run_italic_set = attrs.italic.is_some();
                         if let Some(run) = cur_run.as_mut() {
-                            apply_rpr(run, &e);
+                            run.bold = attrs.bold.unwrap_or(false);
+                            run.italic = attrs.italic.unwrap_or(false);
+                            run.font_size = attrs.font_size;
                         }
                     }
                     b"t" if in_txbody > 0 => in_run_text = true,
@@ -559,7 +1052,34 @@ fn parse_slide_xml(xml: &[u8]) -> (Vec<ShapeBuilder>, ParseIssues) {
                     }
                     b"br" if in_txbody > 0 => push_break!(),
                     b"srgbClr" => {
-                        if let Some(run) = cur_run.as_mut() {
+                        if matches!(
+                            rpr_target,
+                            Some(RprTarget::ParaDef | RprTarget::EndPara | RprTarget::Lst)
+                        ) {
+                            let color = srgb_color(&e);
+                            match rpr_target {
+                                Some(RprTarget::ParaDef) => {
+                                    if cur_para_def.run.color.is_none() {
+                                        cur_para_def.run.color = color;
+                                    }
+                                }
+                                Some(RprTarget::EndPara) => {
+                                    if cur_end_para.color.is_none() {
+                                        cur_end_para.color = color;
+                                    }
+                                }
+                                _ => {
+                                    if let (Some(top), Some(level)) = (stack.last_mut(), lst_level)
+                                    {
+                                        let run =
+                                            &mut top.lst_defaults.entry(level).or_default().run;
+                                        if run.color.is_none() {
+                                            run.color = color;
+                                        }
+                                    }
+                                }
+                            }
+                        } else if let Some(run) = cur_run.as_mut() {
                             if run.color.is_none() {
                                 run.color = srgb_color(&e);
                             }
@@ -572,13 +1092,83 @@ fn parse_slide_xml(xml: &[u8]) -> (Vec<ShapeBuilder>, ParseIssues) {
                         }
                     }
                     b"rPr" if in_txbody > 0 => {
+                        let attrs = parse_rpr_attrs(&e);
+                        cur_run_bold_set = attrs.bold.is_some();
+                        cur_run_italic_set = attrs.italic.is_some();
                         if let Some(run) = cur_run.as_mut() {
-                            apply_rpr(run, &e);
+                            run.bold = attrs.bold.unwrap_or(false);
+                            run.italic = attrs.italic.unwrap_or(false);
+                            run.font_size = attrs.font_size;
                         }
                     }
                     b"pPr" if in_txbody > 0 => {
                         if let Some(para) = cur_para.as_mut() {
                             apply_ppr(para, &e);
+                        }
+                    }
+                    b"chOff" => {
+                        if let Some(top) = stack.last_mut() {
+                            apply_ch_off(top, &e);
+                        }
+                    }
+                    b"chExt" => {
+                        if let Some(top) = stack.last_mut() {
+                            apply_ch_ext(top, &e);
+                        }
+                    }
+                    b"bodyPr" if in_txbody > 0 => {
+                        if let Some(top) = stack.last_mut() {
+                            apply_body_pr(top, &e);
+                        }
+                    }
+                    b"normAutofit" if in_body_pr > 0 => {
+                        if let Some(top) = stack.last_mut() {
+                            apply_norm_autofit(top, &e);
+                        }
+                    }
+                    b"spAutoFit" | b"noAutofit" if in_body_pr > 0 => {
+                        if let Some(top) = stack.last_mut() {
+                            top.body.norm_autofit = false;
+                            top.body.font_scale = 1.0;
+                            top.body.ln_spc_reduction = 0.0;
+                        }
+                    }
+                    b"defRPr" if in_txbody > 0 => {
+                        let attrs = parse_rpr_attrs(&e);
+                        if in_lst_style > 0 {
+                            if let (Some(top), Some(level)) = (stack.last_mut(), lst_level) {
+                                merge_run_defaults(
+                                    &mut top.lst_defaults.entry(level).or_default().run,
+                                    attrs,
+                                );
+                            }
+                        } else {
+                            merge_run_defaults(&mut cur_para_def.run, attrs);
+                        }
+                    }
+                    b"endParaRPr" if in_txbody > 0 => {
+                        merge_run_defaults(&mut cur_end_para, parse_rpr_attrs(&e));
+                    }
+                    b"latin" | b"ea" if in_txbody > 0 => apply_typeface!(e, local),
+                    b"spcPct" | b"spcPts" if in_txbody > 0 => apply_spacing!(e, local),
+                    _ if in_lst_style > 0
+                        && local.len() == 7
+                        && local.starts_with(b"lvl")
+                        && local.ends_with(b"pPr") =>
+                    {
+                        let level = local[3]
+                            .checked_sub(b'1')
+                            .map(|n| (n as u32).min(MAX_PARA_LEVEL));
+                        if let (Some(top), Some(level)) = (stack.last_mut(), level) {
+                            let entry = top.lst_defaults.entry(level).or_default();
+                            if let Some(a) = attr(&e, b"algn") {
+                                entry.align = Some(match a.as_str() {
+                                    "ctr" => "center".to_string(),
+                                    "r" => "right".to_string(),
+                                    "just" => "justify".to_string(),
+                                    _ => "left".to_string(),
+                                });
+                            }
                         }
                     }
                     _ => {}
@@ -620,14 +1210,71 @@ fn parse_slide_xml(xml: &[u8]) -> (Vec<ShapeBuilder>, ParseIssues) {
                 }
                 match local.as_slice() {
                     b"AlternateContent" => alt_content_depth = alt_content_depth.saturating_sub(1),
+                    b"grpSp" => {
+                        // Children were already mapped through this
+                        // group's transform when they closed.
+                        stack.pop();
+                    }
                     b"sp" | b"pic" | b"graphicFrame" | b"cxnSp" => {
-                        if let Some(done) = stack.pop() {
+                        if let Some(mut done) = stack.pop() {
+                            // Map child-space geometry through ancestor
+                            // groups, innermost first; font sizes and
+                            // insets scale with the group.
+                            for group in stack.iter().rev() {
+                                if !group.is_group || !group.has_ch || !group.has_xfrm {
+                                    continue;
+                                }
+                                let sx = group.w as f64 / group.ch_w as f64;
+                                let sy = group.h as f64 / group.ch_h as f64;
+                                if !sx.is_finite() || !sy.is_finite() || sx <= 0.0 || sy <= 0.0 {
+                                    continue;
+                                }
+                                done.x = clamp_coord(
+                                    group.x + ((done.x - group.ch_x) as f64 * sx) as i64,
+                                );
+                                done.y = clamp_coord(
+                                    group.y + ((done.y - group.ch_y) as f64 * sy) as i64,
+                                );
+                                done.w = ((done.w as f64 * sx) as i64).clamp(0, MAX_COORD_EMU);
+                                done.h = ((done.h as f64 * sy) as i64).clamp(0, MAX_COORD_EMU);
+                                done.body.inset_l = ((done.body.inset_l as f64 * sx) as i64)
+                                    .clamp(0, MAX_COORD_EMU);
+                                done.body.inset_r = ((done.body.inset_r as f64 * sx) as i64)
+                                    .clamp(0, MAX_COORD_EMU);
+                                done.body.inset_t = ((done.body.inset_t as f64 * sy) as i64)
+                                    .clamp(0, MAX_COORD_EMU);
+                                done.body.inset_b = ((done.body.inset_b as f64 * sy) as i64)
+                                    .clamp(0, MAX_COORD_EMU);
+                                let font_factor = sy.clamp(0.05, 20.0);
+                                for para in done.paragraphs.iter_mut() {
+                                    for run in para.runs.iter_mut() {
+                                        if let Some(size) = run.font_size {
+                                            run.font_size =
+                                                Some((size * font_factor).clamp(1.0, MAX_FONT_PT));
+                                        }
+                                    }
+                                }
+                            }
                             if shapes.len() < MAX_SHAPES_PER_SLIDE {
                                 shapes.push(done);
                             } else {
                                 issues.truncated = true;
                             }
                         }
+                    }
+                    b"bodyPr" => in_body_pr = in_body_pr.saturating_sub(1),
+                    b"lstStyle" => {
+                        in_lst_style = in_lst_style.saturating_sub(1);
+                        lst_level = None;
+                    }
+                    b"rPr" | b"defRPr" | b"endParaRPr" => rpr_target = None,
+                    b"lnSpc" | b"spcBef" | b"spcAft" => spacing_target = None,
+                    _ if in_lst_style > 0
+                        && local.len() == 7
+                        && local.starts_with(b"lvl")
+                        && local.ends_with(b"pPr") =>
+                    {
+                        lst_level = None;
                     }
                     b"solidFill" => {
                         if fill_depth == Some(depth) {
@@ -657,7 +1304,27 @@ fn parse_slide_xml(xml: &[u8]) -> (Vec<ShapeBuilder>, ParseIssues) {
                     }
                     b"t" => in_run_text = false,
                     b"r" if in_txbody > 0 => {
-                        if let (Some(run), Some(para)) = (cur_run.take(), cur_para.as_mut()) {
+                        if let (Some(mut run), Some(para)) = (cur_run.take(), cur_para.as_mut()) {
+                            // Inherit from pPr/defRPr, then lstStyle
+                            // level defaults (then level 0).
+                            inherit_run(
+                                &mut run,
+                                &cur_para_def.run.clone(),
+                                cur_run_bold_set,
+                                cur_run_italic_set,
+                            );
+                            if let Some(top) = stack.last() {
+                                for level in [para.level, 0] {
+                                    if let Some(d) = top.lst_defaults.get(&level) {
+                                        inherit_run(
+                                            &mut run,
+                                            &d.run,
+                                            cur_run_bold_set,
+                                            cur_run_italic_set,
+                                        );
+                                    }
+                                }
+                            }
                             if !run.text.is_empty() {
                                 if para.runs.len() < MAX_RUNS_PER_PARAGRAPH {
                                     para.runs.push(run);
@@ -672,8 +1339,48 @@ fn parse_slide_xml(xml: &[u8]) -> (Vec<ShapeBuilder>, ParseIssues) {
                             }
                         }
                     }
-                    b"p" if in_txbody > 0 => {
-                        if let Some(para) = cur_para.take() {
+                    b"p" if in_txbody > 0 && in_lst_style == 0 => {
+                        if let Some(mut para) = cur_para.take() {
+                            let lst = stack.last().and_then(|top| {
+                                top.lst_defaults
+                                    .get(&para.level)
+                                    .or_else(|| top.lst_defaults.get(&0))
+                                    .cloned()
+                            });
+                            if para.align.is_none() {
+                                para.align = lst.as_ref().and_then(|d| d.align.clone());
+                            }
+                            para.space_before_pt = cur_para_def
+                                .space_before_pt
+                                .or_else(|| lst.as_ref().and_then(|d| d.space_before_pt));
+                            para.space_after_pt = cur_para_def
+                                .space_after_pt
+                                .or_else(|| lst.as_ref().and_then(|d| d.space_after_pt));
+                            let max_font = para
+                                .runs
+                                .iter()
+                                .filter_map(|r| r.font_size)
+                                .fold(18.0f64, f64::max);
+                            let mut line_spacing = cur_para_def
+                                .line_spacing
+                                .or_else(|| cur_para_def.line_spacing_pt.map(|pt| pt / max_font))
+                                .or_else(|| lst.as_ref().and_then(|d| d.line_spacing))
+                                .or_else(|| {
+                                    lst.as_ref()
+                                        .and_then(|d| d.line_spacing_pt)
+                                        .map(|pt| pt / max_font)
+                                });
+                            if let Some(top) = stack.last() {
+                                if top.body.ln_spc_reduction > 0.0 {
+                                    let base = line_spacing.unwrap_or(1.0);
+                                    line_spacing = Some(base * (1.0 - top.body.ln_spc_reduction));
+                                }
+                            }
+                            para.line_spacing = line_spacing.map(|v| v.clamp(0.5, 3.0));
+                            // endParaRPr fills whatever is still missing.
+                            for run in para.runs.iter_mut() {
+                                inherit_run(run, &cur_end_para, true, true);
+                            }
                             if in_table == 0 {
                                 if let Some(top) = stack.last_mut() {
                                     if top.paragraphs.len() < MAX_PARAGRAPHS_PER_SHAPE {
@@ -1032,6 +1739,99 @@ fn shape_fractions(b: &ShapeBuilder, slide_w: i64, slide_h: i64) -> (f64, f64, f
     )
 }
 
+/// Rough advance width of one character in ems. CJK glyphs are a full
+/// em in the fonts these decks use; Latin averages well under half.
+fn char_width_em(c: char) -> f64 {
+    match c {
+        ' ' => 0.28,
+        '\t' => 1.0,
+        c if ('\u{1100}'..='\u{11FF}').contains(&c)
+            || ('\u{2E80}'..='\u{A4CF}').contains(&c)
+            || ('\u{AC00}'..='\u{D7A3}').contains(&c)
+            || ('\u{F900}'..='\u{FAFF}').contains(&c)
+            || ('\u{FE30}'..='\u{FE6F}').contains(&c)
+            || ('\u{FF00}'..='\u{FF60}').contains(&c)
+            || ('\u{20000}'..='\u{2FA1F}').contains(&c) =>
+        {
+            1.0
+        }
+        'i' | 'I' | 'l' | 'j' | '.' | ',' | ':' | ';' | '\'' | '!' | '|' => 0.28,
+        'm' | 'w' | 'M' | 'W' => 0.85,
+        c if c.is_ascii_uppercase() => 0.68,
+        c if c.is_ascii_digit() => 0.55,
+        c if c.is_ascii() => 0.5,
+        _ => 0.6,
+    }
+}
+
+/// Apply the frame's normAutofit fontScale, fill theme-default fonts,
+/// and — for frames that must not wrap (wrap="none") or were autofit
+/// by PowerPoint — shrink a single-line paragraph whose estimated
+/// width still exceeds the visible box. The estimate guards the
+/// cases fontScale alone cannot: missing/stale autofit data, a box
+/// wider than the slide (centered text then clips at both slide
+/// edges), and local font metrics wider than the author's.
+#[allow(clippy::too_many_arguments)]
+fn apply_text_fit(
+    paragraphs: &mut [PptParagraph],
+    body: &BodyProps,
+    x: f64,
+    w: f64,
+    slide_w_emu: i64,
+    theme: &ThemeFonts,
+) {
+    let slide_w_pt = slide_w_emu as f64 / 12_700.0;
+    for para in paragraphs.iter_mut() {
+        for run in para.runs.iter_mut() {
+            if run.latin_font.is_none() && run.east_asian_font.is_none() {
+                run.latin_font = theme.minor_latin.clone();
+                run.east_asian_font = theme.minor_ea.clone();
+            }
+            if body.norm_autofit && body.font_scale < 1.0 {
+                let base = run.font_size.unwrap_or(18.0);
+                run.font_size = Some((base * body.font_scale).clamp(1.0, MAX_FONT_PT));
+            }
+        }
+        if !(body.wrap_none || body.norm_autofit) {
+            continue;
+        }
+        if para.runs.iter().any(|r| r.text.contains('\n')) {
+            continue;
+        }
+        let insets_pt = (body.inset_l + body.inset_r) as f64 / 12_700.0;
+        let inner_pt = w * slide_w_pt - insets_pt;
+        // Width actually visible on the slide for this alignment: a
+        // centered box wider than the slide clips symmetrically.
+        let visible_pt = match para.align.as_deref() {
+            Some("center") => {
+                let cx = x + w / 2.0;
+                2.0 * cx.min(1.0 - cx) * slide_w_pt - insets_pt
+            }
+            Some("right") => (x + w) * slide_w_pt - body.inset_r as f64 / 12_700.0,
+            _ => (1.0 - x) * slide_w_pt - body.inset_l as f64 / 12_700.0,
+        };
+        let avail_pt = inner_pt.min(visible_pt);
+        if avail_pt < 10.0 {
+            continue;
+        }
+        let est_pt: f64 = para
+            .runs
+            .iter()
+            .map(|run| {
+                let size = run.font_size.unwrap_or(18.0);
+                run.text.chars().map(char_width_em).sum::<f64>() * size
+            })
+            .sum();
+        if est_pt > avail_pt {
+            let factor = (avail_pt / est_pt).clamp(0.3, 1.0);
+            for run in para.runs.iter_mut() {
+                let base = run.font_size.unwrap_or(18.0);
+                run.font_size = Some((base * factor).clamp(1.0, MAX_FONT_PT));
+            }
+        }
+    }
+}
+
 fn load_pptx(
     pptx_path: &Path,
     display_path: &Path,
@@ -1058,6 +1858,22 @@ fn load_pptx(
         ZipArchive::new(file).map_err(|e| format!("无效的 .pptx 压缩包结构: {}", e))?;
 
     let (slide_w, slide_h, slide_parts, presentation_warnings) = parse_presentation(&mut archive)?;
+
+    // Theme fonts resolve +mj-ea/+mn-lt tokens and default run fonts.
+    // Most decks carry exactly one theme part; take the first sorted.
+    let theme = {
+        let mut theme_parts: Vec<&String> = names
+            .iter()
+            .filter(|n| n.starts_with("ppt/theme/") && n.ends_with(".xml"))
+            .collect();
+        theme_parts.sort();
+        match theme_parts.first() {
+            Some(part) => read_entry(&mut archive, part, MAX_XML_BYTES)?
+                .map(|xml| parse_theme_fonts(&xml))
+                .unwrap_or_default(),
+            None => ThemeFonts::default(),
+        }
+    };
 
     let mut warnings = extra_warnings;
     warnings.extend(presentation_warnings);
@@ -1122,7 +1938,7 @@ fn load_pptx(
             None => HashMap::new(),
         };
 
-        let (builders, issues) = parse_slide_xml(&xml);
+        let (builders, issues) = parse_slide_xml(&xml, &theme);
         if issues.malformed {
             malformed_parts += 1;
         }
@@ -1316,6 +2132,7 @@ fn load_pptx(
                     )
                 }
             };
+            apply_text_fit(&mut b.paragraphs, &b.body, x, w, slide_w, &theme);
             shapes_total += 1;
             shapes.push(PptShape {
                 kind: kind.to_string(),
@@ -1327,6 +2144,12 @@ fn load_pptx(
                 image_data_uri,
                 table_rows: b.table_rows,
                 fill_color: b.fill_color,
+                wrap_none: b.body.wrap_none,
+                anchor: b.body.anchor.clone(),
+                inset_l: (b.body.inset_l as f64 / slide_w as f64).clamp(0.0, 0.25),
+                inset_t: (b.body.inset_t as f64 / slide_h as f64).clamp(0.0, 0.25),
+                inset_r: (b.body.inset_r as f64 / slide_w as f64).clamp(0.0, 0.25),
+                inset_b: (b.body.inset_b as f64 / slide_h as f64).clamp(0.0, 0.25),
             });
         }
 
@@ -1718,7 +2541,7 @@ mod tests {
 
     #[test]
     fn parse_slide_shapes_text_and_image() {
-        let (shapes, issues) = parse_slide_xml(SLIDE1.as_bytes());
+        let (shapes, issues) = parse_slide_xml(SLIDE1.as_bytes(), &ThemeFonts::default());
         assert!(!issues.malformed);
         assert_eq!(shapes.len(), 3);
         let title = &shapes[0];
@@ -1747,7 +2570,7 @@ mod tests {
             text_shape("Fallback版"),
             text_shape("普通形状")
         ));
-        let (shapes, issues) = parse_slide_xml(xml.as_bytes());
+        let (shapes, issues) = parse_slide_xml(xml.as_bytes(), &ThemeFonts::default());
         assert!(!issues.malformed);
         assert_eq!(shape_texts(&shapes), vec!["Choice版", "普通形状"]);
     }
@@ -1757,7 +2580,7 @@ mod tests {
         let xml = slide_xml(
             r#"<p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1000000" cy="500000"/></a:xfrm></p:spPr><p:txBody><a:p><a:r><a:t>第一行</a:t></a:r><a:br/><a:r><a:t>第二行</a:t></a:r></a:p></p:txBody></p:sp>"#,
         );
-        let (shapes, _) = parse_slide_xml(xml.as_bytes());
+        let (shapes, _) = parse_slide_xml(xml.as_bytes(), &ThemeFonts::default());
         assert_eq!(shape_texts(&shapes).join(""), "第一行\n第二行");
     }
 
@@ -1766,7 +2589,7 @@ mod tests {
         let xml = slide_xml(
             r#"<p:sp><p:spPr><a:xfrm><a:off x="999999999999" y="-999999999999"/><a:ext cx="999999999999" cy="500000"/></a:xfrm></p:spPr><p:txBody><a:p><a:pPr lvl="99"/><a:r><a:rPr sz="999999"/><a:t>大</a:t></a:r></a:p></p:txBody></p:sp>"#,
         );
-        let (shapes, _) = parse_slide_xml(xml.as_bytes());
+        let (shapes, _) = parse_slide_xml(xml.as_bytes(), &ThemeFonts::default());
         assert_eq!(shapes[0].x, MAX_COORD_EMU);
         assert_eq!(shapes[0].y, -MAX_COORD_EMU);
         assert_eq!(shapes[0].w, MAX_COORD_EMU);
@@ -1781,9 +2604,9 @@ mod tests {
     fn malformed_slide_xml_is_flagged_not_swallowed() {
         let xml = slide_xml(&text_shape("完整"));
         let truncated = &xml.as_bytes()[..xml.len() - 30];
-        let (_, issues) = parse_slide_xml(truncated);
+        let (_, issues) = parse_slide_xml(truncated, &ThemeFonts::default());
         assert!(issues.malformed);
-        let (_, issues) = parse_slide_xml(b"<p:sld><p:sp><unclosed");
+        let (_, issues) = parse_slide_xml(b"<p:sld><p:sp><unclosed", &ThemeFonts::default());
         assert!(issues.malformed);
     }
 
@@ -1801,7 +2624,7 @@ mod tests {
             r#"<p:graphicFrame><p:xfrm><a:off x="0" y="0"/><a:ext cx="1000000" cy="500000"/></p:xfrm><a:graphic><a:graphicData><a:tbl>{}</a:tbl></a:graphicData></a:graphic></p:graphicFrame>"#,
             rows
         ));
-        let (shapes, issues) = parse_slide_xml(xml.as_bytes());
+        let (shapes, issues) = parse_slide_xml(xml.as_bytes(), &ThemeFonts::default());
         assert_eq!(shapes[0].table_rows.len(), MAX_TABLE_ROWS_PER_SHAPE);
         assert!(issues.truncated);
     }
@@ -2096,6 +2919,144 @@ mod tests {
         );
         assert!(data.slides[0].shapes.is_empty());
         assert!(data.warnings.iter().any(|w| w.contains("超过大小上限")));
+    }
+
+    #[test]
+    fn bodypr_norm_autofit_wrap_anchor_insets_and_ea_font() {
+        // Regression (签约背景.pptx): a wide centered one-line frame
+        // fitted by PowerPoint via normAutofit rendered at full size
+        // and clipped at both slide edges; 宋体 ea font was dropped.
+        let xml = slide_xml(
+            r#"<p:sp><p:spPr><a:xfrm><a:off x="-609600" y="365125"/><a:ext cx="13411200" cy="914400"/></a:xfrm></p:spPr><p:txBody><a:bodyPr wrap="none" anchor="ctr" lIns="0" tIns="0" rIns="0" bIns="0"><a:normAutofit fontScale="70000" lnSpcReduction="20000"/></a:bodyPr><a:p><a:pPr algn="ctr"><a:lnSpc><a:spcPct val="120000"/></a:lnSpc><a:defRPr sz="2000"><a:ea typeface="宋体"/></a:defRPr></a:pPr><a:r><a:rPr lang="zh-CN" sz="3200"><a:latin typeface="Calibri"/><a:ea typeface="SimSun"/></a:rPr><a:t>河南信儒实业集团有限公司  河南颐城科技生活服务有限公司</a:t></a:r><a:r><a:t>继承</a:t></a:r></a:p></p:txBody></p:sp>"#,
+        );
+        let (shapes, issues) = parse_slide_xml(xml.as_bytes(), &ThemeFonts::default());
+        assert!(!issues.malformed);
+        let shape = &shapes[0];
+        assert!(shape.body.wrap_none);
+        assert!(shape.body.norm_autofit);
+        assert!((shape.body.font_scale - 0.7).abs() < 1e-9);
+        assert_eq!(shape.body.anchor.as_deref(), Some("middle"));
+        assert_eq!(shape.body.inset_l, 0);
+        let para = &shape.paragraphs[0];
+        // 1.2 line spacing with 20% autofit reduction.
+        assert!((para.line_spacing.unwrap() - 0.96).abs() < 1e-9);
+        let run = &para.runs[0];
+        assert_eq!(run.latin_font.as_deref(), Some("Calibri"));
+        assert_eq!(run.east_asian_font.as_deref(), Some("SimSun"));
+        // Second run inherits size + ea font from pPr/defRPr.
+        let inherited = &para.runs[1];
+        assert_eq!(inherited.font_size, Some(20.0));
+        assert_eq!(inherited.east_asian_font.as_deref(), Some("宋体"));
+    }
+
+    #[test]
+    fn text_fit_applies_font_scale_and_shrinks_overflowing_line() {
+        let mut paras = vec![PptParagraph {
+            runs: vec![PptRun {
+                text: "河南信儒实业集团有限公司河南颐城科技生活服务有限公司战略合作".to_string(),
+                bold: false,
+                italic: false,
+                font_size: Some(48.0),
+                color: None,
+                latin_font: None,
+                east_asian_font: None,
+            }],
+            align: Some("center".to_string()),
+            level: 0,
+            line_spacing: None,
+            space_before_pt: None,
+            space_after_pt: None,
+        }];
+        let body = BodyProps {
+            wrap_none: true,
+            inset_l: 0,
+            inset_r: 0,
+            font_scale: 0.7,
+            norm_autofit: true,
+            ..Default::default()
+        };
+        // Box wider than the slide, centered: visible width is the
+        // slide width (960pt), not the box width.
+        apply_text_fit(
+            &mut paras,
+            &body,
+            -0.1,
+            1.2,
+            12_192_000,
+            &ThemeFonts::default(),
+        );
+        let size = paras[0].runs[0].font_size.unwrap();
+        assert!(size < 48.0 * 0.7, "shrunk past fontScale: {size}");
+        let est: f64 = paras[0].runs[0]
+            .text
+            .chars()
+            .map(char_width_em)
+            .sum::<f64>()
+            * size;
+        assert!(est <= 960.0 + 1.0, "estimated width fits slide: {est}");
+        // Theme default fonts filled in.
+        let theme = ThemeFonts {
+            minor_latin: Some("Calibri".to_string()),
+            minor_ea: Some("宋体".to_string()),
+            ..Default::default()
+        };
+        apply_text_fit(&mut paras, &body, 0.0, 1.0, 12_192_000, &theme);
+        assert_eq!(paras[0].runs[0].east_asian_font.as_deref(), Some("宋体"));
+    }
+
+    #[test]
+    fn theme_tokens_and_lst_style_defaults_resolve() {
+        let theme = parse_theme_fonts(
+            br#"<?xml version="1.0"?><a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:themeElements><a:fontScheme><a:majorFont><a:latin typeface="Calibri Light"/><a:ea typeface="SimSun"/></a:majorFont><a:minorFont><a:latin typeface="Calibri"/><a:ea typeface="Microsoft YaHei"/></a:minorFont></a:fontScheme></a:themeElements></a:theme>"#,
+        );
+        assert_eq!(theme.major_ea.as_deref(), Some("SimSun"));
+        let xml = slide_xml(
+            r#"<p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="5000000" cy="1000000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:lstStyle><a:lvl1pPr algn="ctr"><a:defRPr sz="2800" b="1"><a:latin typeface="+mj-lt"/><a:ea typeface="+mj-ea"/></a:defRPr></a:lvl1pPr></a:lstStyle><a:p><a:r><a:t>主题标题</a:t></a:r></a:p></p:txBody></p:sp>"#,
+        );
+        let (shapes, _) = parse_slide_xml(xml.as_bytes(), &theme);
+        let para = &shapes[0].paragraphs[0];
+        assert_eq!(para.align.as_deref(), Some("center"));
+        let run = &para.runs[0];
+        assert_eq!(run.font_size, Some(28.0));
+        assert!(run.bold);
+        assert_eq!(run.latin_font.as_deref(), Some("Calibri Light"));
+        assert_eq!(run.east_asian_font.as_deref(), Some("SimSun"));
+    }
+
+    #[test]
+    fn group_transform_scales_child_geometry_and_font() {
+        // Group maps child space 12192000 wide onto half the slide;
+        // child at x=6096000 w=6096000 must land at slide x=0.25 w=0.25
+        // (fractions of 12192000) with font halved.
+        let xml = slide_xml(
+            r#"<p:grpSp><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="6096000" cy="3429000"/><a:chOff x="0" y="0"/><a:chExt cx="12192000" cy="6858000"/></a:xfrm></p:grpSpPr><p:sp><p:spPr><a:xfrm><a:off x="6096000" y="0"/><a:ext cx="6096000" cy="1000000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr sz="3200"/><a:t>组内文字</a:t></a:r></a:p></p:txBody></p:sp></p:grpSp>"#,
+        );
+        let (shapes, issues) = parse_slide_xml(xml.as_bytes(), &ThemeFonts::default());
+        assert!(!issues.malformed);
+        assert_eq!(shapes.len(), 1);
+        assert_eq!(shapes[0].x, 3_048_000);
+        assert_eq!(shapes[0].w, 3_048_000);
+        assert_eq!(shapes[0].paragraphs[0].runs[0].font_size, Some(16.0));
+    }
+
+    #[test]
+    fn load_autofit_deck_scales_font_and_keeps_ea_typeface() {
+        let slide = slide_xml(
+            r#"<p:sp><p:spPr><a:xfrm><a:off x="-609600" y="365125"/><a:ext cx="13411200" cy="914400"/></a:xfrm></p:spPr><p:txBody><a:bodyPr wrap="none" anchor="ctr" lIns="0" rIns="0"><a:normAutofit fontScale="70000"/></a:bodyPr><a:p><a:pPr algn="ctr"/><a:r><a:rPr sz="3200"><a:ea typeface="SimSun"/></a:rPr><a:t>河南信儒实业集团有限公司  河南颐城科技生活服务有限公司</a:t></a:r></a:p></p:txBody></p:sp>"#,
+        );
+        let theme = br#"<?xml version="1.0"?><a:theme xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:themeElements><a:fontScheme><a:majorFont><a:latin typeface="Calibri Light"/><a:ea typeface="SimSun"/></a:majorFont><a:minorFont><a:latin typeface="Calibri"/><a:ea typeface="SimSun"/></a:minorFont></a:fontScheme></a:themeElements></a:theme>"#;
+        let data = load_bytes(
+            build_pptx(&slide, "", &[("ppt/theme/theme1.xml", theme)]),
+            "autofit",
+        );
+        let shape = &data.slides[0].shapes[0];
+        assert!(shape.wrap_none);
+        assert_eq!(shape.anchor.as_deref(), Some("middle"));
+        let run = &shape.paragraphs[0].runs[0];
+        assert_eq!(run.east_asian_font.as_deref(), Some("SimSun"));
+        // 32pt at 70% autofit = 22.4pt, estimated width fits the slide.
+        let size = run.font_size.unwrap();
+        assert!((size - 22.4).abs() < 0.01, "fontScale applied: {size}");
     }
 
     #[test]
