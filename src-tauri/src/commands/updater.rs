@@ -1,11 +1,9 @@
-//! 免令牌更新引擎（GitHub Releases 为主源，Gitea 静态分发为过渡兜底源）：
-//! - 主源 https://github.com/qianxiaer/lite-office/releases/latest/download/latest.json
-//! - 兜底源 https://git.askzhao.site/dl/personal/lite-office/latest.json（过渡期保留）
-//! - 双源并发拉取，先做资产完整性预检（SHA256SUMS + 可用 exe 资产同源同 Tag 绑定），
-//!   在可用源中取版本更高者；更高版本资产不完整时回退另一源的可用版本，不被其遮蔽
-//! - 严格 HTTPS / Host / 端口 / 路径与每一跳重定向白名单，且重定向目标与原始来源绑定
-//!   （GitHub 源只许 github.com 与 GitHub 资产域名，Gitea 源只许 git.askzhao.site）；
-//!   资产 URL 必须绑定目标 Tag 与文件名，资产类型由后端按资产名判定、不采信前端传入值
+//! 免令牌更新引擎（GitHub Releases 单源）：
+//! - 更新清单 https://github.com/qianxiaer/lite-office/releases/latest/download/latest.json
+//! - 资产完整性预检（SHA256SUMS.txt + 可用 exe 资产精确绑定目标 Tag 与文件名）
+//! - 严格 HTTPS / Host / 端口 / 路径与每一跳重定向白名单
+//!   （仅允许 github.com 与 GitHub 资产域名）；
+//!   资产类型由后端按资产名判定、不采信前端传入值
 //! - 下载会话 ID 为操作系统 CSPRNG 随机值且带过期时间，apply 只认后端会话
 //! - 严格数值 SemVer（3/4 段）只升不降
 //! - 流式下载限额 + SHA256SUMS.txt 强制校验 + Windows PE / VS_FIXEDFILEINFO 校验
@@ -40,40 +38,6 @@ pub const GITHUB_ASSET_HOSTS: [&str; 2] = [
 ];
 pub const UPDATE_LATEST_URL: &str =
     "https://github.com/qianxiaer/lite-office/releases/latest/download/latest.json";
-
-pub const GITEA_HOST: &str = "git.askzhao.site";
-pub const GITEA_DL_PREFIX: &str = "/dl/personal/lite-office/";
-pub const GITEA_HTML_PREFIX: &str = "/personal/lite-office/";
-pub const GITEA_LATEST_URL: &str =
-    "https://git.askzhao.site/dl/personal/lite-office/latest.json";
-
-/// 更新来源。资产与校验清单必须同源、同 Tag，禁止跨源拼接。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UpdateSource {
-    GitHub,
-    Gitea,
-}
-
-impl UpdateSource {
-    pub fn host(self) -> &'static str {
-        match self {
-            UpdateSource::GitHub => GITHUB_HOST,
-            UpdateSource::Gitea => GITEA_HOST,
-        }
-    }
-    pub fn dl_prefix(self) -> &'static str {
-        match self {
-            UpdateSource::GitHub => GITHUB_DL_PREFIX,
-            UpdateSource::Gitea => GITEA_DL_PREFIX,
-        }
-    }
-    pub fn html_prefix(self) -> &'static str {
-        match self {
-            UpdateSource::GitHub => GITHUB_HTML_PREFIX,
-            UpdateSource::Gitea => GITEA_HTML_PREFIX,
-        }
-    }
-}
 
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024; // 1 MiB
 const MAX_SHA256SUMS_BYTES: u64 = 64 * 1024; // 64 KiB
@@ -346,11 +310,10 @@ fn percent_decode_once(input: &str) -> Result<String, String> {
 
 /// 严格 URL 白名单校验（初始请求 URL）：
 /// - 仅允许 https、443 端口、无 userinfo、无查询参数/锚点
-/// - 主机必须与来源一致（github.com 或 git.askzhao.site）
-/// - 路径及解码后路径以该来源的 allowed_prefix 开头，无 `..`、`.`、`\`、NUL 及编码斜杠/点穿越
+/// - 主机必须为 github.com
+/// - 路径及解码后路径以 allowed_prefix 开头，无 `..`、`.`、`\`、NUL 及编码斜杠/点穿越
 pub fn validate_update_url(
     raw: &str,
-    source: UpdateSource,
     allowed_prefix: &str,
 ) -> Result<url::Url, String> {
     let trimmed = raw.trim();
@@ -371,7 +334,7 @@ pub fn validate_update_url(
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err("更新 URL 不允许包含认证信息".to_string());
     }
-    if parsed.host_str() != Some(source.host()) {
+    if parsed.host_str() != Some(GITHUB_HOST) {
         return Err(format!("更新地址主机不在白名单内: {:?}", parsed.host_str()));
     }
     if parsed.port_or_known_default() != Some(443) {
@@ -426,15 +389,14 @@ pub fn validate_update_url(
 }
 
 /// 校验资产/清单 URL 精确绑定 `<prefix><tag>/<filename>`，防止拿旧 Tag 的
-/// 安装包+旧 SHA256SUMS 拼出降级包，或跨源拼接。
+/// 安装包+旧 SHA256SUMS 拼出降级包。
 pub fn validate_asset_url(
     raw: &str,
-    source: UpdateSource,
     tag_name: &str,
     file_name: &str,
 ) -> Result<url::Url, String> {
-    let parsed = validate_update_url(raw, source, source.dl_prefix())?;
-    let expected_path = format!("{}{}/{}", source.dl_prefix(), tag_name, file_name);
+    let parsed = validate_update_url(raw, GITHUB_DL_PREFIX)?;
+    let expected_path = format!("{}{}/{}", GITHUB_DL_PREFIX, tag_name, file_name);
     if parsed.path() != expected_path {
         return Err(format!(
             "更新资产 URL 与目标版本/文件名不绑定: {}（期望 {}）",
@@ -445,22 +407,11 @@ pub fn validate_asset_url(
     Ok(parsed)
 }
 
-/// 由资产 URL 反推来源（主机决定），未知主机拒绝。
-pub fn source_of_url(raw: &str) -> Result<UpdateSource, String> {
-    let parsed = url::Url::parse(raw.trim()).map_err(|e| format!("更新 URL 解析失败: {}", e))?;
-    match parsed.host_str() {
-        Some(GITHUB_HOST) => Ok(UpdateSource::GitHub),
-        Some(GITEA_HOST) => Ok(UpdateSource::Gitea),
-        other => Err(format!("更新地址主机不在白名单内: {:?}", other)),
-    }
-}
-
-/// 每一跳重定向校验，且目标必须与原始来源绑定：
-/// - GitHub 源：只允许 github.com 下载前缀（latest 入口与按 Tag 下载入口，无查询参数），
+/// 每一跳重定向校验：
+/// - 只允许 github.com 下载前缀（latest 入口与按 Tag 下载入口，无查询参数），
 ///   或 GitHub 资产域名（release-assets / objects.githubusercontent.com，https/443，
-///   允许签名查询参数，但路径无穿越、无 userinfo）；跳到 Gitea 一律拒绝。
-/// - Gitea 源：只允许 git.askzhao.site 分发前缀；跳到 GitHub / GitHub 资产域名一律拒绝。
-pub fn validate_redirect_url(raw: &str, origin: UpdateSource) -> Result<(), String> {
+///   允许签名查询参数，但路径无穿越、无 userinfo）。
+pub fn validate_redirect_url(raw: &str) -> Result<(), String> {
     let trimmed = raw.trim();
     if trimmed.bytes().any(|b| b == 0 || b == b'\\' || b < 0x20 || b == 0x7f) {
         return Err("重定向 URL 包含非法字符".to_string());
@@ -478,19 +429,14 @@ pub fn validate_redirect_url(raw: &str, origin: UpdateSource) -> Result<(), Stri
     if parsed.port_or_known_default() != Some(443) || parsed.port().is_some_and(|p| p != 443) {
         return Err("重定向仅允许 443 端口".to_string());
     }
-    match (origin, parsed.host_str()) {
-        (UpdateSource::GitHub, Some(GITHUB_HOST)) => {
+    match parsed.host_str() {
+        Some(GITHUB_HOST) => {
             // latest 入口与按 Tag 下载入口都允许；validate_update_url 负责无查询/穿越校验
-            validate_update_url(trimmed, UpdateSource::GitHub, GITHUB_DL_PREFIX)
-                .or_else(|_| {
-                    validate_update_url(trimmed, UpdateSource::GitHub, GITHUB_LATEST_PREFIX)
-                })
+            validate_update_url(trimmed, GITHUB_DL_PREFIX)
+                .or_else(|_| validate_update_url(trimmed, GITHUB_LATEST_PREFIX))
                 .map(|_| ())
         }
-        (UpdateSource::Gitea, Some(GITEA_HOST)) => {
-            validate_update_url(trimmed, UpdateSource::Gitea, GITEA_DL_PREFIX).map(|_| ())
-        }
-        (UpdateSource::GitHub, Some(host)) if GITHUB_ASSET_HOSTS.contains(&host) => {
+        Some(host) if GITHUB_ASSET_HOSTS.contains(&host) => {
             let lower_path = parsed.path().to_ascii_lowercase();
             for forbidden in ["%2e", "%2f", "%5c", "%00"] {
                 if lower_path.contains(forbidden) {
@@ -511,24 +457,20 @@ pub fn validate_redirect_url(raw: &str, origin: UpdateSource) -> Result<(), Stri
             }
             Ok(())
         }
-        (_, other) => Err(format!(
-            "重定向主机与原始更新来源不绑定或不在白名单内: {:?}",
-            other
-        )),
+        other => Err(format!("重定向主机不在白名单内: {:?}", other)),
     }
 }
 
-/// 构建绑定原始来源的 HTTP 客户端：每一跳重定向都按该来源校验（见 validate_redirect_url）。
+/// 构建绑定重定向白名单的 HTTP 客户端（见 validate_redirect_url）。
 fn build_http_client(
     total_timeout: Option<Duration>,
     read_timeout: Duration,
-    origin: UpdateSource,
 ) -> Result<reqwest::Client, String> {
     let policy = reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= MAX_REDIRECTS {
             return attempt.error("更新地址重定向次数过多");
         }
-        if let Err(err) = validate_redirect_url(attempt.url().as_str(), origin) {
+        if let Err(err) = validate_redirect_url(attempt.url().as_str()) {
             return attempt.error(format!("已拦截不安全的重定向: {}", err));
         }
         attempt.follow()
@@ -994,11 +936,10 @@ pub fn get_app_version() -> String {
 
 async fn fetch_manifest(
     client: &reqwest::Client,
-    source: UpdateSource,
     latest_url: &str,
     latest_prefix: &str,
 ) -> Result<(ReleaseManifest, ParsedVersion), String> {
-    let url = validate_update_url(latest_url, source, latest_prefix)?;
+    let url = validate_update_url(latest_url, latest_prefix)?;
     let bytes =
         fetch_bytes_limited(client, &url, MAX_MANIFEST_BYTES, "更新清单 latest.json").await?;
     let manifest: ReleaseManifest =
@@ -1010,10 +951,9 @@ async fn fetch_manifest(
     Ok((manifest, ver))
 }
 
-/// 单源清单经资产完整性预检后的候选：usable 表示 SHA256SUMS 与至少一个 exe 资产
-/// 都同源且精确绑定该源 Tag/文件名、大小不超限，可真正下载更新。
+/// 清单经资产完整性预检后的候选：usable 表示 SHA256SUMS 与至少一个 exe 资产
+/// 都精确绑定目标 Tag 与文件名、大小不超限，可真正下载更新。
 struct SourceCandidate {
-    source: UpdateSource,
     version: ParsedVersion,
     tag_name: String,
     name: Option<String>,
@@ -1027,24 +967,16 @@ struct SourceCandidate {
     unusable_reason: Option<String>,
 }
 
-fn source_label(source: UpdateSource) -> &'static str {
-    match source {
-        UpdateSource::GitHub => "GitHub",
-        UpdateSource::Gitea => "Gitea",
-    }
-}
-
 /// 资产完整性预检：逐个资产做同源 + Tag/文件名精确绑定校验，不合格的直接丢弃；
-/// 预检后缺 SHA256SUMS 或无可用 exe 资产的源标记为不可用，不参与版本比较遮蔽另一源。
+/// 预检后缺 SHA256SUMS 或无可用 exe 资产的清单标记为不可用。
 fn evaluate_manifest(
-    source: UpdateSource,
     manifest: ReleaseManifest,
     version: ParsedVersion,
 ) -> SourceCandidate {
     let html_url = manifest
         .html_url
         .as_deref()
-        .and_then(|u| validate_update_url(u, source, source.html_prefix()).ok())
+        .and_then(|u| validate_update_url(u, GITHUB_HTML_PREFIX).ok())
         .map(|u| u.to_string());
 
     let mut sha256sums_url: Option<String> = None;
@@ -1055,10 +987,9 @@ fn evaluate_manifest(
         if !is_safe_asset_name(&asset.name) {
             continue;
         }
-        // 资产 URL 必须同源且精确绑定 <tag>/<文件名>，旧 Tag 资产混入直接丢弃
+        // 资产 URL 必须精确绑定 <tag>/<文件名>，旧 Tag 或第三方主机资产直接丢弃
         let Ok(validated_url) = validate_asset_url(
             &asset.browser_download_url,
-            source,
             &manifest.tag_name,
             &asset.name,
         ) else {
@@ -1102,10 +1033,10 @@ fn evaluate_manifest(
 
     let mut missing: Vec<&str> = Vec::new();
     if sha256sums_url.is_none() {
-        missing.push("缺少同源同 Tag 绑定的 SHA256SUMS.txt");
+        missing.push("缺少同 Tag 绑定的 SHA256SUMS.txt");
     }
     if portable.is_none() && installer.is_none() {
-        missing.push("无同源同 Tag 绑定的可用 exe 资产");
+        missing.push("无同 Tag 绑定的可用 exe 资产");
     }
     let usable = missing.is_empty();
     let unusable_reason = if usable {
@@ -1115,7 +1046,6 @@ fn evaluate_manifest(
     };
 
     SourceCandidate {
-        source,
         version,
         tag_name: manifest.tag_name,
         name: manifest.name,
@@ -1130,55 +1060,20 @@ fn evaluate_manifest(
     }
 }
 
-/// 在预检后的候选中选源（entries: 来源/版本/是否可用，返回下标）：
-/// - 有可用源时取可用源中版本最高者（同版本优先 GitHub）；更高版本源资产不完整
-///   只记日志回退，不遮蔽可用版本；
-/// - 可用源版本不高于当前、但存在资产不完整的更高版本时报错（不能假报已是最新）；
-/// - 无可用源时：最高版本不高于当前则照常返回（无需更新，资产缺失不影响），
-///   高于当前则报错说明资产不完整。
-fn select_candidate_index(
-    entries: &[(UpdateSource, ParsedVersion, bool)],
+/// 发现更高版本但资产不完整时报错拦截（不能假报已是最新）；
+/// 不高于当前版本时即使资产缺失也照常返回（无需更新）。
+fn ensure_candidate_usable_for_update(
+    candidate: &SourceCandidate,
     current_ver: ParsedVersion,
-) -> Result<usize, String> {
-    if entries.is_empty() {
-        return Err("无可用的更新来源".to_string());
+) -> Result<(), String> {
+    if !candidate.usable && candidate.version > current_ver {
+        return Err(format!(
+            "发现新版本 {}，但其更新资产不完整（{}），暂时无法更新",
+            candidate.version.canonical_string(),
+            candidate.unusable_reason.as_deref().unwrap_or("资产不完整")
+        ));
     }
-    let best_of = |want_usable: bool| -> Option<usize> {
-        entries
-            .iter()
-            .enumerate()
-            .filter(|(_, (_, _, usable))| *usable == want_usable)
-            .max_by_key(|(_, (source, version, _))| {
-                (*version, *source == UpdateSource::GitHub)
-            })
-            .map(|(i, _)| i)
-    };
-    if let Some(best) = best_of(true) {
-        if entries[best].1 > current_ver {
-            return Ok(best);
-        }
-        if let Some(broken) = best_of(false) {
-            if entries[broken].1 > current_ver {
-                return Err(format!(
-                    "发现新版本 {}（{} 源），但其更新资产不完整，暂时无法更新；另一源可用版本不高于当前版本 {}",
-                    entries[broken].1.canonical_string(),
-                    source_label(entries[broken].0),
-                    current_ver.canonical_string()
-                ));
-            }
-        }
-        return Ok(best);
-    }
-    let best = best_of(false).expect("entries 非空时必有候选");
-    if entries[best].1 <= current_ver {
-        Ok(best)
-    } else {
-        Err(format!(
-            "发现新版本 {}（{} 源），但其更新资产不完整，暂时无法更新",
-            entries[best].1.canonical_string(),
-            source_label(entries[best].0)
-        ))
-    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1186,90 +1081,23 @@ pub async fn check_for_updates() -> Result<UpdateCheckResult, String> {
     let current_raw = env!("CARGO_PKG_VERSION");
     let current_ver = ParsedVersion::parse_plain(current_raw)?;
 
-    // 双源过渡：GitHub Releases 为主源，Gitea 静态分发为兜底源。两源并发拉取
-    // （各自客户端绑定来源做重定向校验），不再先等主源超时才轮到兜底源；
-    // 任一源失败/资产不完整都留日志，不静默吞掉。老客户端只认 Gitea，因此过渡版
-    // 必须同时发到 Gitea 静态分发，老客户端才能升上来；升到过渡版后即切到 GitHub
-    // 主源，Gitea 侧此后可冻结但不要删（见 README 过渡说明）。
-    let github_client = build_http_client(
-        Some(REQUEST_TIMEOUT),
-        REQUEST_TIMEOUT,
-        UpdateSource::GitHub,
-    )?;
-    let gitea_client = build_http_client(
-        Some(REQUEST_TIMEOUT),
-        REQUEST_TIMEOUT,
-        UpdateSource::Gitea,
-    )?;
-    let (github, gitea) = futures_util::future::join(
-        fetch_manifest(
-            &github_client,
-            UpdateSource::GitHub,
-            UPDATE_LATEST_URL,
-            GITHUB_LATEST_PREFIX,
-        ),
-        fetch_manifest(
-            &gitea_client,
-            UpdateSource::Gitea,
-            GITEA_LATEST_URL,
-            GITEA_DL_PREFIX,
-        ),
-    )
-    .await;
+    let client = build_http_client(Some(REQUEST_TIMEOUT), REQUEST_TIMEOUT)?;
+    let (manifest, version) = fetch_manifest(&client, UPDATE_LATEST_URL, GITHUB_LATEST_PREFIX)
+        .await
+        .map_err(|err| {
+            eprintln!("[updater] 检查更新失败：{}", err);
+            format!("检查更新失败：{}", err)
+        })?;
 
-    let mut candidates: Vec<SourceCandidate> = Vec::new();
-    let mut source_errors: Vec<String> = Vec::new();
-    for (source, result) in [
-        (UpdateSource::GitHub, github),
-        (UpdateSource::Gitea, gitea),
-    ] {
-        match result {
-            Ok((manifest, version)) => {
-                let candidate = evaluate_manifest(source, manifest, version);
-                if !candidate.usable {
-                    eprintln!(
-                        "[updater] {} 源 {} 资产预检不通过：{}",
-                        source_label(source),
-                        candidate.version.canonical_string(),
-                        candidate.unusable_reason.as_deref().unwrap_or("资产不完整")
-                    );
-                }
-                candidates.push(candidate);
-            }
-            Err(err) => {
-                eprintln!("[updater] {} 源检查更新失败：{}", source_label(source), err);
-                source_errors.push(format!("{} 源（{}）", source_label(source), err));
-            }
-        }
+    let candidate = evaluate_manifest(manifest, version);
+    if !candidate.usable {
+        eprintln!(
+            "[updater] {} 资产预检不通过：{}",
+            candidate.version.canonical_string(),
+            candidate.unusable_reason.as_deref().unwrap_or("资产不完整")
+        );
     }
-    if candidates.is_empty() {
-        return Err(format!("检查更新失败：{}", source_errors.join("；")));
-    }
-
-    let entries: Vec<(UpdateSource, ParsedVersion, bool)> = candidates
-        .iter()
-        .map(|c| (c.source, c.version, c.usable))
-        .collect();
-    let selected = select_candidate_index(&entries, current_ver).map_err(|err| {
-        if source_errors.is_empty() {
-            err
-        } else {
-            format!("{}（另一源失败：{}）", err, source_errors.join("；"))
-        }
-    })?;
-    // 选定可用版本低于另一源的资产不完整版本时留日志，便于排查发版资产缺失
-    for (i, c) in candidates.iter().enumerate() {
-        if i != selected && !c.usable && c.version > candidates[selected].version {
-            eprintln!(
-                "[updater] {} 源版本 {} 更高但资产不完整，回退到 {} 源可用版本 {}",
-                source_label(c.source),
-                c.version.canonical_string(),
-                source_label(candidates[selected].source),
-                candidates[selected].version.canonical_string()
-            );
-        }
-    }
-    let candidate = candidates.into_iter().nth(selected).expect("下标来自候选列表");
+    ensure_candidate_usable_for_update(&candidate, current_ver)?;
     let latest_ver = candidate.version;
 
     let (can_hot_swap, writable_reason) = match current_exe_path()
@@ -1345,19 +1173,15 @@ pub async fn download_update(
         return Err("更新资产超过允许的大小上限".to_string());
     }
 
-    // 资产与校验清单必须同源、且 URL 精确绑定目标 Tag 与文件名，
+    // 资产与校验清单 URL 必须精确绑定目标 Tag 与文件名，
     // 防止前端传入旧 Tag 安装包 + 旧 SHA256SUMS 拼出降级包。
-    let source = source_of_url(&req.download_url)?;
-    if source_of_url(&req.sha256sums_url)? != source {
-        return Err("更新资产与 SHA256SUMS.txt 来源不一致，已中止下载".to_string());
-    }
     let tag_name = format!("v{}", target_ver.canonical_string());
-    let asset_url = validate_asset_url(&req.download_url, source, &tag_name, &req.asset_name)?;
-    let sums_url = validate_asset_url(&req.sha256sums_url, source, &tag_name, "SHA256SUMS.txt")?;
+    let asset_url = validate_asset_url(&req.download_url, &tag_name, &req.asset_name)?;
+    let sums_url = validate_asset_url(&req.sha256sums_url, &tag_name, "SHA256SUMS.txt")?;
 
     // 1. 拉取并解析 SHA256SUMS.txt（小文件使用总超时 20s）
     emit_progress(&app, "fetching_sums", 0, req.expected_size, 0);
-    let meta_client = build_http_client(Some(REQUEST_TIMEOUT), REQUEST_TIMEOUT, source)?;
+    let meta_client = build_http_client(Some(REQUEST_TIMEOUT), REQUEST_TIMEOUT)?;
     let sums_bytes =
         fetch_bytes_limited(&meta_client, &sums_url, MAX_SHA256SUMS_BYTES, "校验清单 SHA256SUMS.txt")
             .await?;
@@ -1411,7 +1235,7 @@ pub async fn download_update(
         .map_err(|e| format!("创建临时更新文件失败: {}", e))?;
 
     // 3. 流式下载（无总生命周期超时，仅 30s 空闲读超时）并支持最多 2 次 Range 断点续传
-    let download_client = build_http_client(None, DOWNLOAD_READ_TIMEOUT, source)?;
+    let download_client = build_http_client(None, DOWNLOAD_READ_TIMEOUT)?;
     let mut hasher = Sha256::new();
     let mut downloaded = 0u64;
     let mut total = req.expected_size;
@@ -1822,67 +1646,41 @@ mod tests {
 
     #[test]
     fn url_whitelist_allows_valid_urls() {
-        // GitHub 主源
-        assert!(validate_update_url(UPDATE_LATEST_URL, UpdateSource::GitHub, GITHUB_LATEST_PREFIX).is_ok());
+        assert!(validate_update_url(UPDATE_LATEST_URL, GITHUB_LATEST_PREFIX).is_ok());
         assert!(validate_asset_url(
             "https://github.com/qianxiaer/lite-office/releases/download/v0.2.0/lite-office.exe",
-            UpdateSource::GitHub,
             "v0.2.0",
             "lite-office.exe"
+        )
+        .is_ok());
+        assert!(validate_update_url(
+            "https://github.com/qianxiaer/lite-office/releases/download/v0.2.0/SHA256SUMS.txt",
+            GITHUB_DL_PREFIX
+        )
+        .is_ok());
+        assert!(validate_update_url(
+            "https://github.com:443/qianxiaer/lite-office/releases/download/v0.2.0/SHA256SUMS.txt",
+            GITHUB_DL_PREFIX
         )
         .is_ok());
         assert!(validate_update_url(
             "https://github.com/qianxiaer/lite-office/releases/tag/v0.2.0",
-            UpdateSource::GitHub,
             GITHUB_HTML_PREFIX
-        )
-        .is_ok());
-        // Gitea 过渡兜底源
-        assert!(validate_update_url(GITEA_LATEST_URL, UpdateSource::Gitea, GITEA_DL_PREFIX).is_ok());
-        assert!(validate_asset_url(
-            "https://git.askzhao.site/dl/personal/lite-office/v0.2.0/lite-office.exe",
-            UpdateSource::Gitea,
-            "v0.2.0",
-            "lite-office.exe"
-        )
-        .is_ok());
-        assert!(validate_update_url(
-            "https://git.askzhao.site:443/dl/personal/lite-office/v0.2.0/SHA256SUMS.txt",
-            UpdateSource::Gitea,
-            GITEA_DL_PREFIX
-        )
-        .is_ok());
-        assert!(validate_update_url(
-            "https://git.askzhao.site/personal/lite-office/releases/tag/v0.2.0",
-            UpdateSource::Gitea,
-            GITEA_HTML_PREFIX
         )
         .is_ok());
     }
 
     #[test]
     fn asset_url_must_bind_tag_and_filename() {
-        // 旧 Tag 安装包冒充新版本、跨源、文件名不符都拒绝
-        for (url, source) in [
-            (
-                "https://github.com/qianxiaer/lite-office/releases/download/v0.1.2/LiteOffice_0.1.2_x64-setup.exe",
-                UpdateSource::GitHub,
-            ),
-            (
-                "https://git.askzhao.site/dl/personal/lite-office/v0.2.0/other.exe",
-                UpdateSource::Gitea,
-            ),
-            (
-                "https://github.com/qianxiaer/lite-office/releases/download/v0.2.0/lite-office.exe",
-                UpdateSource::Gitea,
-            ),
-            (
-                "https://github.com/qianxiaer/other-repo/releases/download/v0.2.0/lite-office.exe",
-                UpdateSource::GitHub,
-            ),
+        // 旧 Tag 安装包冒充新版本、第三方主机、文件名不符、错仓库都拒绝
+        for url in [
+            "https://github.com/qianxiaer/lite-office/releases/download/v0.1.2/LiteOffice_0.1.2_x64-setup.exe",
+            "https://github.com/qianxiaer/lite-office/releases/download/v0.2.0/other.exe",
+            "https://evil.example/qianxiaer/lite-office/releases/download/v0.2.0/lite-office.exe",
+            "https://github.com/qianxiaer/other-repo/releases/download/v0.2.0/lite-office.exe",
         ] {
             assert!(
-                validate_asset_url(url, source, "v0.2.0", "lite-office.exe").is_err(),
+                validate_asset_url(url, "v0.2.0", "lite-office.exe").is_err(),
                 "should reject: {}",
                 url
             );
@@ -1890,8 +1688,7 @@ mod tests {
     }
 
     #[test]
-    fn redirect_whitelist_bound_to_origin_source() {
-        // GitHub 源：github.com 下载前缀与 GitHub 资产域名允许，跳 Gitea 拒绝
+    fn redirect_whitelist_allows_github_and_asset_hosts_only() {
         for ok in [
             "https://github.com/qianxiaer/lite-office/releases/download/v0.2.0/lite-office.exe",
             "https://github.com/qianxiaer/lite-office/releases/latest/download/latest.json",
@@ -1899,13 +1696,13 @@ mod tests {
             "https://objects.githubusercontent.com/github-production-release-asset/123/abc?X-Amz-Signature=xyz",
         ] {
             assert!(
-                validate_redirect_url(ok, UpdateSource::GitHub).is_ok(),
-                "github origin should allow: {}",
+                validate_redirect_url(ok).is_ok(),
+                "github redirect should allow: {}",
                 ok
             );
         }
         for bad in [
-            "https://git.askzhao.site/dl/personal/lite-office/v0.2.0/lite-office.exe",
+            "https://evil.example/lite-office.exe",
             "http://release-assets.githubusercontent.com/a/b?sig=x",
             "https://evil.githubusercontent.com/a/b?sig=x",
             "https://release-assets.githubusercontent.com.evil.example/a?sig=x",
@@ -1916,27 +1713,8 @@ mod tests {
             "https://objects.githubusercontent.com:8443/a?sig=x",
         ] {
             assert!(
-                validate_redirect_url(bad, UpdateSource::GitHub).is_err(),
-                "github origin should reject: {}",
-                bad
-            );
-        }
-        // Gitea 源：只允许 git.askzhao.site 分发前缀，跳 GitHub / 资产域名拒绝
-        assert!(validate_redirect_url(
-            "https://git.askzhao.site/dl/personal/lite-office/v0.2.0/lite-office.exe",
-            UpdateSource::Gitea
-        )
-        .is_ok());
-        for bad in [
-            "https://github.com/qianxiaer/lite-office/releases/download/v0.2.0/lite-office.exe",
-            "https://release-assets.githubusercontent.com/a/b?sig=x",
-            "https://objects.githubusercontent.com/a/b?sig=x",
-            "https://git.askzhao.site/dl/personal/other/v0.2.0/a.exe",
-            "https://git.askzhao.site/dl/personal/lite-office/v0.2.0/a.exe?token=x",
-        ] {
-            assert!(
-                validate_redirect_url(bad, UpdateSource::Gitea).is_err(),
-                "gitea origin should reject: {}",
+                validate_redirect_url(bad).is_err(),
+                "github redirect should reject: {}",
                 bad
             );
         }
@@ -1967,9 +1745,8 @@ mod tests {
     #[test]
     fn manifest_precheck_requires_sums_and_bound_exe() {
         let v = ParsedVersion(0, 2, 0, 0);
-        // 完整：SHA256SUMS + 便携版 + 安装包同源同 Tag 绑定
+        // 完整：SHA256SUMS + 便携版 + 安装包同 Tag 绑定
         let full = evaluate_manifest(
-            UpdateSource::GitHub,
             manifest_with_assets(
                 "v0.2.0",
                 vec![
@@ -1988,10 +1765,9 @@ mod tests {
 
         // 缺 SHA256SUMS -> 不可用
         let no_sums = evaluate_manifest(
-            UpdateSource::Gitea,
             manifest_with_assets(
                 "v0.3.0",
-                vec![manifest_asset("lite-office.exe", "https://git.askzhao.site/dl/personal/lite-office/v0.3.0/lite-office.exe")],
+                vec![manifest_asset("lite-office.exe", "https://github.com/qianxiaer/lite-office/releases/download/v0.3.0/lite-office.exe")],
             ),
             ParsedVersion(0, 3, 0, 0),
         );
@@ -2000,7 +1776,6 @@ mod tests {
 
         // 资产 URL 未绑定 Tag（旧 Tag 资产）-> 丢弃后无可用 exe -> 不可用
         let unbound = evaluate_manifest(
-            UpdateSource::GitHub,
             manifest_with_assets(
                 "v0.3.0",
                 vec![
@@ -2013,58 +1788,52 @@ mod tests {
         assert!(!unbound.usable);
         assert!(unbound.portable.is_none() && unbound.installer.is_none());
 
-        // 跨源资产（Gitea 清单里塞 GitHub URL）-> 不可用
-        let cross = evaluate_manifest(
-            UpdateSource::Gitea,
+        // 第三方主机资产 URL -> 丢弃后不可用
+        let third_party = evaluate_manifest(
             manifest_with_assets(
                 "v0.3.0",
                 vec![
-                    manifest_asset("SHA256SUMS.txt", "https://git.askzhao.site/dl/personal/lite-office/v0.3.0/SHA256SUMS.txt"),
-                    manifest_asset("lite-office.exe", "https://github.com/qianxiaer/lite-office/releases/download/v0.3.0/lite-office.exe"),
+                    manifest_asset("SHA256SUMS.txt", "https://github.com/qianxiaer/lite-office/releases/download/v0.3.0/SHA256SUMS.txt"),
+                    manifest_asset("lite-office.exe", "https://evil.example/qianxiaer/lite-office/releases/download/v0.3.0/lite-office.exe"),
                 ],
             ),
             ParsedVersion(0, 3, 0, 0),
         );
-        assert!(!cross.usable);
+        assert!(!third_party.usable);
     }
 
     #[test]
-    fn source_selection_prefers_usable_over_broken_higher() {
+    fn incomplete_higher_version_candidate_is_rejected() {
         let cur = ParsedVersion(0, 1, 5, 0);
-        let gh = UpdateSource::GitHub;
-        let gt = UpdateSource::Gitea;
-        // 更高版本资产不完整不遮蔽另一源可用版本（两个方向都测）
-        assert_eq!(
-            select_candidate_index(&[(gh, ParsedVersion(0, 3, 0, 0), false), (gt, ParsedVersion(0, 2, 0, 0), true)], cur),
-            Ok(1)
+        let broken_higher = evaluate_manifest(
+            manifest_with_assets(
+                "v0.3.0",
+                vec![manifest_asset("lite-office.exe", "https://github.com/qianxiaer/lite-office/releases/download/v0.3.0/lite-office.exe")],
+            ),
+            ParsedVersion(0, 3, 0, 0),
         );
-        assert_eq!(
-            select_candidate_index(&[(gh, ParsedVersion(0, 2, 0, 0), true), (gt, ParsedVersion(0, 3, 0, 0), false)], cur),
-            Ok(0)
+        assert!(ensure_candidate_usable_for_update(&broken_higher, cur).is_err());
+
+        let broken_current = evaluate_manifest(
+            manifest_with_assets(
+                "v0.1.5",
+                vec![manifest_asset("lite-office.exe", "https://github.com/qianxiaer/lite-office/releases/download/v0.1.5/lite-office.exe")],
+            ),
+            cur,
         );
-        // 两源都可用取高，同版本优先 GitHub
-        assert_eq!(
-            select_candidate_index(&[(gh, ParsedVersion(0, 2, 0, 0), true), (gt, ParsedVersion(0, 3, 0, 0), true)], cur),
-            Ok(1)
+        assert!(ensure_candidate_usable_for_update(&broken_current, cur).is_ok());
+
+        let usable_higher = evaluate_manifest(
+            manifest_with_assets(
+                "v0.2.0",
+                vec![
+                    manifest_asset("SHA256SUMS.txt", "https://github.com/qianxiaer/lite-office/releases/download/v0.2.0/SHA256SUMS.txt"),
+                    manifest_asset("lite-office.exe", "https://github.com/qianxiaer/lite-office/releases/download/v0.2.0/lite-office.exe"),
+                ],
+            ),
+            ParsedVersion(0, 2, 0, 0),
         );
-        assert_eq!(
-            select_candidate_index(&[(gt, ParsedVersion(0, 2, 0, 0), true), (gh, ParsedVersion(0, 2, 0, 0), true)], cur),
-            Ok(1)
-        );
-        // 可用源不高于当前、但有资产不完整的更高版本 -> 报错不假报最新
-        assert!(select_candidate_index(
-            &[(gh, ParsedVersion(0, 1, 5, 0), true), (gt, ParsedVersion(0, 3, 0, 0), false)],
-            cur
-        )
-        .is_err());
-        // 无可用源且最高版本不高于当前 -> 照常返回（无需更新）
-        assert_eq!(
-            select_candidate_index(&[(gh, ParsedVersion(0, 1, 5, 0), false)], cur),
-            Ok(0)
-        );
-        // 无可用源且有更高版本 -> 报错
-        assert!(select_candidate_index(&[(gh, ParsedVersion(0, 3, 0, 0), false)], cur).is_err());
-        assert!(select_candidate_index(&[], cur).is_err());
+        assert!(ensure_candidate_usable_for_update(&usable_higher, cur).is_ok());
     }
 
     #[test]
@@ -2149,36 +1918,23 @@ mod tests {
 
     #[test]
     fn url_whitelist_rejects_unsafe_urls() {
-        let cases = [
-            "http://git.askzhao.site/dl/personal/lite-office/latest.json",
-            "https://evil.example/dl/personal/lite-office/latest.json",
-            "https://git.askzhao.site:8443/dl/personal/lite-office/latest.json",
-            "https://user:pass@git.askzhao.site/dl/personal/lite-office/latest.json",
-            "https://git.askzhao.site/dl/personal/other-repo/latest.json",
-            "https://git.askzhao.site/dl/personal/lite-office/../other/a.exe",
-            "https://git.askzhao.site/dl/personal/lite-office/%2e%2e/other/a.exe",
-            "https://git.askzhao.site/dl/personal/lite-office/v0.1.0\\a.exe",
-            "https://git.askzhao.site/dl/personal/lite-office/latest.json?token=abc",
-            "https://git.askzhao.site/personal/lite-office/releases/download/v0.2.0/a.exe",
-        ];
-        for bad in cases {
-            assert!(
-                validate_update_url(bad, UpdateSource::Gitea, GITEA_DL_PREFIX).is_err(),
-                "should reject: {}",
-                bad
-            );
-        }
-        // GitHub 源同样拒绝 http/错仓库/带查询/资产域名直连（资产域名只允许出现在重定向跳）
         for bad in [
             "http://github.com/qianxiaer/lite-office/releases/latest/download/latest.json",
+            "https://evil.example/qianxiaer/lite-office/releases/latest/download/latest.json",
+            "https://github.com:8443/qianxiaer/lite-office/releases/latest/download/latest.json",
+            "https://user:pass@github.com/qianxiaer/lite-office/releases/latest/download/latest.json",
             "https://github.com/qianxiaer/other/releases/latest/download/latest.json",
+            "https://github.com/qianxiaer/lite-office/releases/download/../other/a.exe",
+            "https://github.com/qianxiaer/lite-office/releases/download/%2e%2e/other/a.exe",
+            "https://github.com/qianxiaer/lite-office/releases/download/v0.1.0\\a.exe",
+            "https://github.com/qianxiaer/lite-office/releases/latest/download/latest.json?token=abc",
             "https://github.com/qianxiaer/lite-office/releases/download/v0.2.0/a.exe?token=x",
             "https://release-assets.githubusercontent.com/a/b?sig=x",
             "https://objects.githubusercontent.com/a/b",
         ] {
             assert!(
-                validate_update_url(bad, UpdateSource::GitHub, GITHUB_DL_PREFIX).is_err()
-                    && validate_update_url(bad, UpdateSource::GitHub, GITHUB_LATEST_PREFIX).is_err(),
+                validate_update_url(bad, GITHUB_DL_PREFIX).is_err()
+                    && validate_update_url(bad, GITHUB_LATEST_PREFIX).is_err(),
                 "should reject: {}",
                 bad
             );

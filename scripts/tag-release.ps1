@@ -175,4 +175,4 @@ if ($LASTEXITCODE -ne 0) { throw "推送 main 分支失败" }
 git push origin $Tag
 if ($LASTEXITCODE -ne 0) { throw "推送 Tag $Tag 失败" }
 
-Write-Host "已推送 main 与 $Tag 到 origin，Gitea 服务器将自动编译打包并发布到 /dl/personal/lite-office/latest.json。" -ForegroundColor Green
+Write-Host "已推送 main 与 $Tag 到 origin，GitHub Actions 将自动编译打包并发布 GitHub Release。" -ForegroundColor Green
