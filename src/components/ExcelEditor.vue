@@ -21,6 +21,7 @@ import type {
   SheetData,
   SpreadsheetData,
 } from "../api/office";
+import type { ExcelPrintCell, ExcelPrintPreviewPayload } from "../utils/printLayout";
 
 const props = withDefaults(
   defineProps<{
@@ -1269,7 +1270,48 @@ function getPrintInfo(): { rows: number; cols: number; cells: number } {
   return { rows: b.rows, cols: b.cols, cells: b.rows * b.cols };
 }
 
-defineExpose({ finishPendingEdit, getPrintInfo });
+function getPrintPreviewData(): ExcelPrintPreviewPayload {
+  finishPendingEdit();
+  const sheet = activeSheet.value;
+  ensureColWidths(sheet);
+  const b = printBounds.value;
+  const cols = Math.max(1, b.cols);
+  const maxPreviewRows = Math.max(20, Math.floor(20_000 / cols));
+  const truncatedPreview = b.rows * cols > 20_000;
+  const rows = truncatedPreview ? Math.min(b.rows, maxPreviewRows) : b.rows;
+  const colWidths: number[] = [];
+  for (let c = 0; c < cols; c++) {
+    colWidths.push(sheet.col_widths[c] ?? 108);
+  }
+  const cells: ExcelPrintCell[][] = [];
+  for (let r = 0; r < rows; r++) {
+    const rowCells: ExcelPrintCell[] = [];
+    for (let c = 0; c < cols; c++) {
+      const hidden = isHiddenByMerge(r, c, true);
+      const span = getMergeSpan(r, c);
+      rowCells.push({
+        text: hidden ? "" : getDisplayValue(r, c),
+        hidden,
+        rowSpan: span?.rowSpan,
+        colSpan: span?.colSpan,
+        style: hidden ? {} : cellInlineStyle(r, c),
+      });
+    }
+    cells.push(rowCells);
+  }
+  return {
+    kind: "excel",
+    sheetName: sheet.name,
+    rows,
+    cols,
+    totalRows: b.rows,
+    truncatedPreview,
+    colWidths,
+    cells,
+  };
+}
+
+defineExpose({ finishPendingEdit, getPrintInfo, getPrintPreviewData });
 
 function cellInlineStyle(r: number, c: number) {
   const st = getCell(r, c)?.style;

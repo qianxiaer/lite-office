@@ -232,6 +232,8 @@ export interface PrintConfig {
   fitWidth: boolean;
   showGrid: boolean;
   showHeaders: boolean;
+  pageRange?: string;
+  pptIncludeNotes?: boolean;
 }
 
 export const isTauriRuntime = (): boolean => {

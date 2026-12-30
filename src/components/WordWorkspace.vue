@@ -14,6 +14,7 @@ import {
   RotateCcw,
 } from "lucide-vue-next";
 import type { DocxBlock, WordDocumentData } from "../api/office";
+import type { PrintPreviewPayload } from "../utils/printLayout";
 
 const props = defineProps<{
   data: WordDocumentData;
@@ -370,12 +371,52 @@ async function prepareForPrint(): Promise<void> {
   await nextTick();
 }
 
+async function getPrintPreviewData(): Promise<PrintPreviewPayload> {
+  if (hasPreview.value && !printUsesDraft.value) {
+    await renderDocxPreview();
+    await nextTick();
+    const host = previewHost.value;
+    if (host) {
+      const stylesCss = Array.from(host.querySelectorAll("style"))
+        .map((s) => s.textContent || "")
+        .join("\n");
+      const sectionHtmls = Array.from(
+        host.querySelectorAll(".docx-wrapper > section.docx")
+      ).map((sec) => sec.outerHTML);
+      if (sectionHtmls.length > 0) {
+        return { kind: "word_docx", stylesCss, sectionHtmls };
+      }
+    }
+  }
+  return {
+    kind: "word_draft",
+    blocks: draftBlocks.value
+      .filter((b) => b.text.trim() !== "")
+      .map((b) => ({ text: b.text, isHeading: isHeading(b) })),
+  };
+}
+
+function applyPrintPageFilter(selectedPages: Set<number> | null) {
+  const host = previewHost.value;
+  if (!host) return;
+  const sections = host.querySelectorAll(".docx-wrapper > section.docx");
+  sections.forEach((sec, idx) => {
+    if (selectedPages && !selectedPages.has(idx + 1)) {
+      sec.classList.add("print-page-excluded");
+    } else {
+      sec.classList.remove("print-page-excluded");
+    }
+  });
+}
+
 defineExpose({
   getPendingUpdates,
   getFreeformBlocks,
   hasPreview,
   switchToPreview,
   prepareForPrint,
+  getPrintPreviewData,
+  applyPrintPageFilter,
   printUsesDraft,
   stateError,
 });

@@ -140,6 +140,10 @@
     page-break-after: auto;
   }
 
+  .docx-wrapper > section.docx.print-page-excluded {
+    display: none !important;
+  }
+
   /* Fallback word editor print */
   .word-paper-editor {
     box-shadow: none !important;
@@ -202,5 +206,15 @@
 
   .ppt-slide-print:last-child {
     page-break-after: auto;
+  }
+
+  .ppt-slide-print-notes {
+    margin-top: 8pt;
+    padding: 6pt 8pt;
+    border-top: 0.5pt solid #cbd5e1;
+    font-size: 10pt;
+    line-height: 1.45;
+    color: #1e293b;
+    white-space: pre-wrap;
   }
 }

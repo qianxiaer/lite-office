@@ -21,6 +21,7 @@ import {
   Info,
 } from "lucide-vue-next";
 import type { MarkdownDocumentData } from "../api/office";
+import type { MarkdownPrintPreviewPayload } from "../utils/printLayout";
 
 const props = defineProps<{
   data: MarkdownDocumentData;
@@ -292,10 +293,19 @@ function flushPreviewForPrint() {
   rebuildPreview();
 }
 
+function getPrintPreviewData(): MarkdownPrintPreviewPayload {
+  flushPreviewForPrint();
+  return {
+    kind: "markdown",
+    html: renderedHtml.value,
+  };
+}
+
 defineExpose({
   getContent,
   markSaved,
   flushPreviewForPrint,
+  getPrintPreviewData,
 });
 </script>
 

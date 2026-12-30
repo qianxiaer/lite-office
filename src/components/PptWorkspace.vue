@@ -45,12 +45,15 @@ import {
   type PptRun,
   type PptShape,
   type PptSlide,
+  type PrintConfig,
 } from "../api/office";
+import { parsePageRange, type PptPrintPreviewPayload } from "../utils/printLayout";
 import PptSlideRenderer, { type ResizeHandle } from "./PptSlideRenderer.vue";
 import PptSlideshowOverlay from "./PptSlideshowOverlay.vue";
 
 const props = defineProps<{
   data: PptDocumentData;
+  printConfig?: PrintConfig;
 }>();
 
 const emit = defineEmits<{
@@ -1459,6 +1462,22 @@ function getSlideCount(): number {
   return draftSlides.value.length;
 }
 
+function getPrintPreviewData(): PptPrintPreviewPayload {
+  prepareForPrint();
+  return {
+    kind: "ppt",
+    slides: cloneSlides(draftSlides.value),
+    slideWidthEmu: draftWidthEmu.value,
+    slideHeightEmu: draftHeightEmu.value,
+  };
+}
+
+const filteredPrintSlides = computed(() => {
+  const parsed = parsePageRange(props.printConfig?.pageRange, draftSlides.value.length);
+  if (!parsed.valid || !parsed.pages) return draftSlides.value;
+  return draftSlides.value.filter((_, idx) => parsed.pages!.has(idx + 1));
+});
+
 defineExpose({
   getSavePayload,
   markSaved,
@@ -1467,6 +1486,7 @@ defineExpose({
   exitSlideshow,
   getSlideCount,
   prepareForPrint,
+  getPrintPreviewData,
 });
 </script>
 
@@ -2085,7 +2105,7 @@ defineExpose({
     <!-- Print surface: always renders latest draft slides -->
     <div v-if="printArmed" class="ppt-print print-only" aria-hidden="true">
       <div
-        v-for="(slide, idx) in draftSlides"
+        v-for="(slide, idx) in filteredPrintSlides"
         :key="`print-${idx}`"
         class="ppt-slide-print"
       >
@@ -2094,6 +2114,12 @@ defineExpose({
           :slide-width-emu="draftWidthEmu"
           :slide-height-emu="draftHeightEmu"
         />
+        <div
+          v-if="printConfig?.pptIncludeNotes && slide.notes"
+          class="ppt-slide-print-notes"
+        >
+          <strong>演讲者备注：</strong>{{ slide.notes }}
+        </div>
       </div>
     </div>
   </div>

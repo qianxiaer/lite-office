@@ -90,6 +90,7 @@ import {
   type UpdateProgressEvent,
   type WordDocumentData,
 } from "./api/office";
+import { parsePageRange, type PrintPreviewPayload } from "./utils/printLayout";
 
 interface OfficeTab {
   id: string;
@@ -162,7 +163,10 @@ const printConfig = ref<PrintConfig>({
   fitWidth: true,
   showGrid: true,
   showHeaders: false,
+  pageRange: "",
+  pptIncludeNotes: false,
 });
+const printPreviewPayload = ref<PrintPreviewPayload | null>(null);
 
 interface ToastItem {
   id: number;
@@ -1143,10 +1147,33 @@ async function closeTab(id: string) {
   }
 }
 
-function openPrintModal() {
-  if (!activeTab.value) {
+async function openPrintModal() {
+  const tab = activeTab.value;
+  if (!tab) {
     toast("请先打开一个表格或文档后再打印", "info");
     return;
+  }
+  // Reset per-open pageRange so switching from a long deck to a 1-page doc won't fail range check.
+  printConfig.value = { ...printConfig.value, pageRange: "" };
+  try {
+    if (tab.kind === "excel") {
+      printPreviewPayload.value = excelRefs.get(tab.id)?.getPrintPreviewData() ?? null;
+    } else if (tab.kind === "word") {
+      const w = wordRefs.get(tab.id);
+      if (w) {
+        await w.prepareForPrint();
+        printPreviewPayload.value = await w.getPrintPreviewData();
+      } else {
+        printPreviewPayload.value = null;
+      }
+    } else if (tab.kind === "markdown") {
+      printPreviewPayload.value = markdownRefs.get(tab.id)?.getPrintPreviewData() ?? null;
+    } else if (tab.kind === "ppt") {
+      printPreviewPayload.value = pptRefs.get(tab.id)?.getPrintPreviewData() ?? null;
+    }
+  } catch (err) {
+    toast(`生成打印预览失败：${errText(err)}`, "error");
+    printPreviewPayload.value = null;
   }
   printModalOpen.value = true;
   refreshPrinters(true);
@@ -1165,7 +1192,10 @@ const printRangeText = computed(() => {
     return "打印内容：按排版渲染后的完整 Markdown 文档。";
   }
   if (tab.kind === "ppt") {
-    const count = pptRefs.get(tab.id)?.getSlideCount() ?? tab.ppt?.slides.length ?? 0;
+    const count =
+      printPreviewPayload.value?.kind === "ppt"
+        ? printPreviewPayload.value.slides.length
+        : pptRefs.get(tab.id)?.getSlideCount() ?? tab.ppt?.slides.length ?? 0;
     return `打印内容：全部 ${count} 页幻灯片，每页一张纸（按当前最新内容）。`;
   }
   const word = wordRefs.get(tab.id);
@@ -1212,6 +1242,12 @@ async function executePrint() {
   applyDynamicPrintStyle();
   if (tab.kind === "word") {
     await wordRefs.get(tab.id)?.prepareForPrint();
+    const sectionCount =
+      printPreviewPayload.value?.kind === "word_docx"
+        ? printPreviewPayload.value.sectionHtmls.length
+        : 1;
+    const parsed = parsePageRange(printConfig.value.pageRange, sectionCount);
+    wordRefs.get(tab.id)?.applyPrintPageFilter(parsed.valid ? parsed.pages : null);
   } else if (tab.kind === "markdown") {
     markdownRefs.get(tab.id)?.flushPreviewForPrint();
   } else if (tab.kind === "ppt") {
@@ -1223,6 +1259,9 @@ async function executePrint() {
   await new Promise((resolve) => requestAnimationFrame(() => resolve(null)));
   const disarm = () => {
     printArmedTabId.value = null;
+    if (tab.kind === "word") {
+      wordRefs.get(tab.id)?.applyPrintPageFilter(null);
+    }
     window.removeEventListener("afterprint", disarm);
   };
   window.addEventListener("afterprint", disarm);
@@ -1753,6 +1792,7 @@ onBeforeUnmount(() => {
             v-else-if="tab.kind === 'ppt' && tab.ppt"
             :ref="(el: unknown) => setPptRef(tab.id, el)"
             :data="tab.ppt"
+            :print-config="printConfig"
             @dirty="markTabDirty(tab, $event)"
             @update-stats="tab.stats = $event"
             @notice="toast($event, 'info')"
@@ -1815,9 +1855,11 @@ onBeforeUnmount(() => {
     <PrintSettingsModal
       :open="printModalOpen"
       :doc-kind="activeTab?.kind || 'word'"
+      :doc-title="activeTab?.title"
       :printers="printers"
       :loading-printers="loadingPrinters"
       :range-text="printRangeText"
+      :preview-payload="printPreviewPayload"
       v-model="printConfig"
       @close="printModalOpen = false"
       @refresh-printers="refreshPrinters(true)"
