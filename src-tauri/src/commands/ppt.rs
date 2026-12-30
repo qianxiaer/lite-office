@@ -45,37 +45,37 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const CONVERT_TIMEOUT: Duration = Duration::from_secs(90);
 /// Slide count cap: a deck beyond this is truncated with a warning rather
 /// than pinning unbounded IPC payload per tab.
-const MAX_SLIDES: usize = 500;
-const MAX_SHAPES_PER_SLIDE: usize = 2000;
+pub(crate) const MAX_SLIDES: usize = 500;
+pub(crate) const MAX_SHAPES_PER_SLIDE: usize = 2000;
 /// Deck-wide caps (per-slide caps alone would allow 500 x 2000 shapes and
 /// unbounded text/table/IPC payload). Content past a cap is truncated
 /// with a warning; what already loaded keeps working.
-const MAX_SHAPES_TOTAL: usize = 20_000;
-const MAX_PARAGRAPHS_PER_SHAPE: usize = 500;
-const MAX_PARAGRAPHS_TOTAL: usize = 50_000;
-const MAX_RUNS_PER_PARAGRAPH: usize = 256;
-const MAX_RUN_CHARS: usize = 20_000;
-const MAX_TEXT_BYTES_TOTAL: usize = 2_000_000;
-const MAX_TABLE_ROWS_PER_SHAPE: usize = 500;
-const MAX_TABLE_COLS: usize = 64;
-const MAX_TABLE_CELL_CHARS: usize = 5_000;
-const MAX_TABLE_CELLS_TOTAL: usize = 20_000;
-const MAX_NOTES_CHARS: usize = 20_000;
+pub(crate) const MAX_SHAPES_TOTAL: usize = 20_000;
+pub(crate) const MAX_PARAGRAPHS_PER_SHAPE: usize = 500;
+pub(crate) const MAX_PARAGRAPHS_TOTAL: usize = 50_000;
+pub(crate) const MAX_RUNS_PER_PARAGRAPH: usize = 256;
+pub(crate) const MAX_RUN_CHARS: usize = 20_000;
+pub(crate) const MAX_TEXT_BYTES_TOTAL: usize = 2_000_000;
+pub(crate) const MAX_TABLE_ROWS_PER_SHAPE: usize = 500;
+pub(crate) const MAX_TABLE_COLS: usize = 64;
+pub(crate) const MAX_TABLE_CELL_CHARS: usize = 5_000;
+pub(crate) const MAX_TABLE_CELLS_TOTAL: usize = 20_000;
+pub(crate) const MAX_NOTES_CHARS: usize = 20_000;
 const MAX_NOTES_LINES: usize = 500;
 /// Cumulative slide/rels/notes XML read across the deck.
 const MAX_SLIDE_XML_BYTES_TOTAL: u64 = 128 * 1024 * 1024;
 /// Total embedded-image budget (raw bytes, unique images) across the
 /// deck. Images past the budget are dropped with a warning; text keeps
 /// working. The same image referenced many times counts once.
-const MAX_IMAGE_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_IMAGE_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
+pub(crate) const MAX_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_IMAGE_SHAPES_TOTAL: usize = 2_000;
 /// Pixel caps: a tiny compressed file can still declare e.g. 30000x30000
 /// pixels and exhaust the webview when decoded, so dimensions from the
 /// image header are checked before the image is handed to the frontend.
-const MAX_IMAGE_DIMENSION: u32 = 8_192;
-const MAX_IMAGE_PIXELS: u64 = 25_000_000;
-const MAX_IMAGE_PIXELS_TOTAL: u64 = 60_000_000;
+pub(crate) const MAX_IMAGE_DIMENSION: u32 = 8_192;
+pub(crate) const MAX_IMAGE_PIXELS: u64 = 25_000_000;
+pub(crate) const MAX_IMAGE_PIXELS_TOTAL: u64 = 60_000_000;
 /// How much of an image entry is read up front to find its dimensions.
 /// PNG/GIF/BMP/WebP carry them in the first bytes; JPEG SOF markers sit
 /// after APP segments, hence the generous scan window.
@@ -83,15 +83,15 @@ const IMAGE_HEADER_SCAN_BYTES: u64 = 512 * 1024;
 /// Geometry clamps. PowerPoint's own slide-size limit is 56 inches;
 /// coordinates far outside the slide are clamped so a crafted deck
 /// cannot hand the frontend absurd percentages / font sizes.
-const MIN_SLIDE_EMU: i64 = 91_440; // 0.1 inch
-const MAX_SLIDE_EMU: i64 = 56 * 914_400;
+pub(crate) const MIN_SLIDE_EMU: i64 = 91_440; // 0.1 inch
+pub(crate) const MAX_SLIDE_EMU: i64 = 56 * 914_400;
 const MAX_COORD_EMU: i64 = 200_000_000;
-const MIN_FONT_PT: f64 = 4.0;
-const MAX_FONT_PT: f64 = 200.0;
+pub(crate) const MIN_FONT_PT: f64 = 4.0;
+pub(crate) const MAX_FONT_PT: f64 = 200.0;
 const MAX_PARA_LEVEL: u32 = 8;
 /// Default 16:9 slide size (EMU) when presentation.xml omits sldSz.
-const DEFAULT_SLIDE_W: i64 = 12_192_000;
-const DEFAULT_SLIDE_H: i64 = 6_858_000;
+pub(crate) const DEFAULT_SLIDE_W: i64 = 12_192_000;
+pub(crate) const DEFAULT_SLIDE_H: i64 = 6_858_000;
 
 fn extract_file_name(path: &Path) -> String {
     path.file_name()
@@ -296,6 +296,7 @@ struct RunDefaults {
     font_size: Option<f64>,
     bold: Option<bool>,
     italic: Option<bool>,
+    underline: Option<bool>,
     color: Option<String>,
     latin_font: Option<String>,
     east_asian_font: Option<String>,
@@ -448,6 +449,9 @@ struct ShapeBuilder {
     image_rid: Option<String>,
     table_rows: Vec<Vec<String>>,
     fill_color: Option<String>,
+    border_color: Option<String>,
+    border_width_pt: Option<f64>,
+    shape_preset: Option<String>,
     /// Placeholder type from <p:ph type="..."/> (title/body/...), when
     /// this shape is a layout placeholder. Placeholders often carry no
     /// xfrm of their own (position lives in the layout, which we do not
@@ -474,6 +478,8 @@ struct ParseIssues {
     malformed: bool,
     /// A size/count cap cut content off.
     truncated: bool,
+    /// Slide contains timing/animations or transitions.
+    has_timing_or_transition: bool,
 }
 
 fn clamp_coord(v: i64) -> i64 {
@@ -576,6 +582,11 @@ fn parse_rpr_attrs(e: &BytesStart) -> RunDefaults {
         Some("0") | Some("false") => Some(false),
         _ => None,
     };
+    let underline = match attr(e, b"u").as_deref() {
+        Some("none") => Some(false),
+        Some(v) if !v.is_empty() => Some(true),
+        _ => None,
+    };
     RunDefaults {
         // sz is in hundredths of a point; clamp instead of trusting it.
         font_size: attr(e, b"sz")
@@ -584,6 +595,7 @@ fn parse_rpr_attrs(e: &BytesStart) -> RunDefaults {
             .map(|v| (v / 100.0).clamp(MIN_FONT_PT, MAX_FONT_PT)),
         bold: flag(b"b"),
         italic: flag(b"i"),
+        underline,
         ..Default::default()
     }
 }
@@ -598,11 +610,20 @@ fn merge_run_defaults(dst: &mut RunDefaults, src: RunDefaults) {
     if src.italic.is_some() {
         dst.italic = src.italic;
     }
+    if src.underline.is_some() {
+        dst.underline = src.underline;
+    }
 }
 
 /// Fill a run's missing properties from inherited defaults (first
 /// source that declares each property wins, caller orders sources).
-fn inherit_run(run: &mut PptRun, defaults: &RunDefaults, bold_set: bool, italic_set: bool) {
+fn inherit_run(
+    run: &mut PptRun,
+    defaults: &RunDefaults,
+    bold_set: bool,
+    italic_set: bool,
+    underline_set: bool,
+) {
     if run.font_size.is_none() {
         run.font_size = defaults.font_size;
     }
@@ -623,6 +644,11 @@ fn inherit_run(run: &mut PptRun, defaults: &RunDefaults, bold_set: bool, italic_
     if !italic_set {
         if let Some(i) = defaults.italic {
             run.italic = i;
+        }
+    }
+    if !underline_set {
+        if let Some(u) = defaults.underline {
+            run.underline = u;
         }
     }
 }
@@ -666,7 +692,7 @@ enum SpacingTarget {
 /// (theme tokens included) with defRPr/lstStyle inheritance.
 /// mc:AlternateContent renders only its mc:Choice branch; the mc:Fallback
 /// duplicate is skipped so shapes do not render twice.
-fn parse_slide_xml(xml: &[u8], theme: &ThemeFonts) -> (Vec<ShapeBuilder>, ParseIssues) {
+fn parse_slide_xml(xml: &[u8], theme: &ThemeFonts) -> (Vec<ShapeBuilder>, Option<String>, ParseIssues) {
     let mut shapes: Vec<ShapeBuilder> = Vec::new();
     let mut issues = ParseIssues::default();
     let mut reader = Reader::from_reader(xml);
@@ -681,8 +707,12 @@ fn parse_slide_xml(xml: &[u8], theme: &ThemeFonts) -> (Vec<ShapeBuilder>, ParseI
     let mut in_table = 0usize;
     let mut cur_row: Vec<String> = Vec::new();
     let mut cur_cell: Option<String> = None;
-    // Fill color context: solidFill directly under spPr (not run props).
+    // Fill color context: solidFill directly under spPr (not run props or ln).
     let mut fill_depth: Option<usize> = None;
+    let mut in_bg = 0usize;
+    let mut bg_fill_depth: Option<usize> = None;
+    let mut slide_bg_color: Option<String> = None;
+    let mut in_ln_depth: Option<usize> = None;
     let mut depth = 0usize;
     // AlternateContent: depth of open AlternateContent elements, and the
     // depth at which a Fallback subtree being skipped started.
@@ -698,6 +728,7 @@ fn parse_slide_xml(xml: &[u8], theme: &ThemeFonts) -> (Vec<ShapeBuilder>, ParseI
     let mut cur_end_para = RunDefaults::default();
     let mut cur_run_bold_set = false;
     let mut cur_run_italic_set = false;
+    let mut cur_run_underline_set = false;
 
     // <a:br/> is a line break inside a paragraph; keep it as '\n' (the
     // frontend renders run text with pre-wrap).
@@ -714,12 +745,7 @@ fn parse_slide_xml(xml: &[u8], theme: &ThemeFonts) -> (Vec<ShapeBuilder>, ParseI
             } else if let Some(para) = cur_para.as_mut() {
                 para.runs.push(PptRun {
                     text: "\n".to_string(),
-                    bold: false,
-                    italic: false,
-                    font_size: None,
-                    color: None,
-                    latin_font: None,
-                    east_asian_font: None,
+                    ..Default::default()
                 });
             }
         };
@@ -907,8 +933,41 @@ fn parse_slide_xml(xml: &[u8], theme: &ThemeFonts) -> (Vec<ShapeBuilder>, ParseI
                             apply_blip(top, &e);
                         }
                     }
+                    b"bg" if stack.is_empty() => in_bg += 1,
+                    b"timing" | b"transition" => issues.has_timing_or_transition = true,
+                    b"ln" if in_txbody == 0 && !stack.is_empty() && in_ln_depth.is_none() => {
+                        in_ln_depth = Some(depth);
+                        if let Some(top) = stack.last_mut() {
+                            if let Some(w_emu) = attr(&e, b"w").and_then(|v| v.parse::<f64>().ok())
+                            {
+                                if w_emu.is_finite() && w_emu > 0.0 {
+                                    top.border_width_pt =
+                                        Some((w_emu / 12_700.0).clamp(0.25, 24.0));
+                                }
+                            }
+                        }
+                    }
+                    b"noFill" if in_ln_depth.is_some() => {
+                        if let Some(top) = stack.last_mut() {
+                            top.border_color = None;
+                            top.border_width_pt = None;
+                        }
+                    }
+                    b"prstGeom" if in_txbody == 0 && !stack.is_empty() => {
+                        if let Some(prst) = attr(&e, b"prst") {
+                            if matches!(prst.as_str(), "rect" | "roundRect" | "ellipse") {
+                                if let Some(top) = stack.last_mut() {
+                                    if top.shape_preset.is_none() {
+                                        top.shape_preset = Some(prst);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     b"solidFill" => {
-                        if in_txbody == 0 {
+                        if in_bg > 0 && stack.is_empty() {
+                            bg_fill_depth = Some(depth);
+                        } else if in_txbody == 0 && in_ln_depth.is_none() {
                             fill_depth = Some(depth);
                         }
                     }
@@ -943,6 +1002,21 @@ fn parse_slide_xml(xml: &[u8], theme: &ThemeFonts) -> (Vec<ShapeBuilder>, ParseI
                         } else if let Some(run) = cur_run.as_mut() {
                             if run.color.is_none() {
                                 run.color = srgb_color(&e);
+                            }
+                        } else if in_ln_depth.is_some() {
+                            if let Some(top) = stack.last_mut() {
+                                if top.border_color.is_none() {
+                                    if let Some(c) = srgb_color(&e) {
+                                        top.border_color = Some(c);
+                                        if top.border_width_pt.is_none() {
+                                            top.border_width_pt = Some(1.0);
+                                        }
+                                    }
+                                }
+                            }
+                        } else if bg_fill_depth.is_some() {
+                            if slide_bg_color.is_none() {
+                                slide_bg_color = srgb_color(&e);
                             }
                         } else if fill_depth.is_some() {
                             if let Some(top) = stack.last_mut() {
@@ -996,14 +1070,10 @@ fn parse_slide_xml(xml: &[u8], theme: &ThemeFonts) -> (Vec<ShapeBuilder>, ParseI
                     b"r" if in_txbody > 0 => {
                         cur_run_bold_set = false;
                         cur_run_italic_set = false;
+                        cur_run_underline_set = false;
                         cur_run = Some(PptRun {
                             text: String::new(),
-                            bold: false,
-                            italic: false,
-                            font_size: None,
-                            color: None,
-                            latin_font: None,
-                            east_asian_font: None,
+                            ..Default::default()
                         });
                     }
                     b"rPr" if in_txbody > 0 => {
@@ -1011,9 +1081,11 @@ fn parse_slide_xml(xml: &[u8], theme: &ThemeFonts) -> (Vec<ShapeBuilder>, ParseI
                         let attrs = parse_rpr_attrs(&e);
                         cur_run_bold_set = attrs.bold.is_some();
                         cur_run_italic_set = attrs.italic.is_some();
+                        cur_run_underline_set = attrs.underline.is_some();
                         if let Some(run) = cur_run.as_mut() {
                             run.bold = attrs.bold.unwrap_or(false);
                             run.italic = attrs.italic.unwrap_or(false);
+                            run.underline = attrs.underline.unwrap_or(false);
                             run.font_size = attrs.font_size;
                         }
                     }
@@ -1051,6 +1123,24 @@ fn parse_slide_xml(xml: &[u8], theme: &ThemeFonts) -> (Vec<ShapeBuilder>, ParseI
                         }
                     }
                     b"br" if in_txbody > 0 => push_break!(),
+                    b"timing" | b"transition" => issues.has_timing_or_transition = true,
+                    b"noFill" if in_ln_depth.is_some() => {
+                        if let Some(top) = stack.last_mut() {
+                            top.border_color = None;
+                            top.border_width_pt = None;
+                        }
+                    }
+                    b"prstGeom" if in_txbody == 0 && !stack.is_empty() => {
+                        if let Some(prst) = attr(&e, b"prst") {
+                            if matches!(prst.as_str(), "rect" | "roundRect" | "ellipse") {
+                                if let Some(top) = stack.last_mut() {
+                                    if top.shape_preset.is_none() {
+                                        top.shape_preset = Some(prst);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     b"srgbClr" => {
                         if matches!(
                             rpr_target,
@@ -1083,6 +1173,21 @@ fn parse_slide_xml(xml: &[u8], theme: &ThemeFonts) -> (Vec<ShapeBuilder>, ParseI
                             if run.color.is_none() {
                                 run.color = srgb_color(&e);
                             }
+                        } else if in_ln_depth.is_some() {
+                            if let Some(top) = stack.last_mut() {
+                                if top.border_color.is_none() {
+                                    if let Some(c) = srgb_color(&e) {
+                                        top.border_color = Some(c);
+                                        if top.border_width_pt.is_none() {
+                                            top.border_width_pt = Some(1.0);
+                                        }
+                                    }
+                                }
+                            }
+                        } else if bg_fill_depth.is_some() {
+                            if slide_bg_color.is_none() {
+                                slide_bg_color = srgb_color(&e);
+                            }
                         } else if fill_depth.is_some() {
                             if let Some(top) = stack.last_mut() {
                                 if top.fill_color.is_none() {
@@ -1095,9 +1200,11 @@ fn parse_slide_xml(xml: &[u8], theme: &ThemeFonts) -> (Vec<ShapeBuilder>, ParseI
                         let attrs = parse_rpr_attrs(&e);
                         cur_run_bold_set = attrs.bold.is_some();
                         cur_run_italic_set = attrs.italic.is_some();
+                        cur_run_underline_set = attrs.underline.is_some();
                         if let Some(run) = cur_run.as_mut() {
                             run.bold = attrs.bold.unwrap_or(false);
                             run.italic = attrs.italic.unwrap_or(false);
+                            run.underline = attrs.underline.unwrap_or(false);
                             run.font_size = attrs.font_size;
                         }
                     }
@@ -1276,7 +1383,16 @@ fn parse_slide_xml(xml: &[u8], theme: &ThemeFonts) -> (Vec<ShapeBuilder>, ParseI
                     {
                         lst_level = None;
                     }
+                    b"bg" => in_bg = in_bg.saturating_sub(1),
+                    b"ln" => {
+                        if in_ln_depth == Some(depth) {
+                            in_ln_depth = None;
+                        }
+                    }
                     b"solidFill" => {
+                        if bg_fill_depth == Some(depth) {
+                            bg_fill_depth = None;
+                        }
                         if fill_depth == Some(depth) {
                             fill_depth = None;
                         }
@@ -1312,6 +1428,7 @@ fn parse_slide_xml(xml: &[u8], theme: &ThemeFonts) -> (Vec<ShapeBuilder>, ParseI
                                 &cur_para_def.run.clone(),
                                 cur_run_bold_set,
                                 cur_run_italic_set,
+                                cur_run_underline_set,
                             );
                             if let Some(top) = stack.last() {
                                 for level in [para.level, 0] {
@@ -1321,6 +1438,7 @@ fn parse_slide_xml(xml: &[u8], theme: &ThemeFonts) -> (Vec<ShapeBuilder>, ParseI
                                             &d.run,
                                             cur_run_bold_set,
                                             cur_run_italic_set,
+                                            cur_run_underline_set,
                                         );
                                     }
                                 }
@@ -1379,7 +1497,7 @@ fn parse_slide_xml(xml: &[u8], theme: &ThemeFonts) -> (Vec<ShapeBuilder>, ParseI
                             para.line_spacing = line_spacing.map(|v| v.clamp(0.5, 3.0));
                             // endParaRPr fills whatever is still missing.
                             for run in para.runs.iter_mut() {
-                                inherit_run(run, &cur_end_para, true, true);
+                                inherit_run(run, &cur_end_para, true, true, true);
                             }
                             if in_table == 0 {
                                 if let Some(top) = stack.last_mut() {
@@ -1409,7 +1527,7 @@ fn parse_slide_xml(xml: &[u8], theme: &ThemeFonts) -> (Vec<ShapeBuilder>, ParseI
             _ => {}
         }
     }
-    (shapes, issues)
+    (shapes, slide_bg_color, issues)
 }
 
 /// Speaker-notes plain text from a notesSlide part.
@@ -1511,7 +1629,7 @@ fn parse_notes_text(xml: &[u8]) -> (Option<String>, ParseIssues) {
     (text, issues)
 }
 
-fn image_mime(part: &str) -> Option<&'static str> {
+pub(crate) fn image_mime(part: &str) -> Option<&'static str> {
     let lower = part.to_ascii_lowercase();
     if lower.ends_with(".png") {
         Some("image/png")
@@ -1534,7 +1652,7 @@ fn image_mime(part: &str) -> Option<&'static str> {
 /// SVG/other payload cannot ride in under a raster extension. None when
 /// the header is malformed, mismatched, or (JPEG) the SOF marker lies
 /// beyond the scanned prefix.
-fn image_dimensions(bytes: &[u8], mime: &str) -> Option<(u32, u32)> {
+pub(crate) fn image_dimensions(bytes: &[u8], mime: &str) -> Option<(u32, u32)> {
     fn be16(b: &[u8], i: usize) -> Option<u32> {
         Some(u16::from_be_bytes([*b.get(i)?, *b.get(i + 1)?]) as u32)
     }
@@ -1681,7 +1799,7 @@ fn image_size_fits(declared_bytes: u64, remaining_budget: u64) -> bool {
     declared_bytes <= MAX_IMAGE_BYTES && declared_bytes <= remaining_budget
 }
 
-fn image_pixels_fit(width: u32, height: u32, pixels_used_total: u64) -> bool {
+pub(crate) fn image_pixels_fit(width: u32, height: u32, pixels_used_total: u64) -> bool {
     let pixels = width as u64 * height as u64;
     width <= MAX_IMAGE_DIMENSION
         && height <= MAX_IMAGE_DIMENSION
@@ -1832,7 +1950,7 @@ fn apply_text_fit(
     }
 }
 
-fn load_pptx(
+pub(crate) fn load_pptx(
     pptx_path: &Path,
     display_path: &Path,
     source_format: &str,
@@ -1877,6 +1995,23 @@ fn load_pptx(
 
     let mut warnings = extra_warnings;
     warnings.extend(presentation_warnings);
+    let is_liteoffice_native = read_entry(&mut archive, "docProps/app.xml", MAX_XML_BYTES)
+        .ok()
+        .flatten()
+        .map(|bytes| {
+            let text = String::from_utf8_lossy(&bytes);
+            text.contains("<Application>LiteOffice</Application>")
+        })
+        .unwrap_or(false);
+    let has_advanced_parts = names.iter().any(|n| {
+        let lower = n.to_ascii_lowercase();
+        lower.starts_with("ppt/charts/")
+            || lower.starts_with("ppt/diagrams/")
+            || lower.starts_with("ppt/activex/")
+            || lower.starts_with("ppt/embeddings/")
+            || lower.contains("vbaproject")
+            || (lower.starts_with("ppt/media/") && image_mime(n).is_none())
+    });
     if names
         .iter()
         .any(|n| n.to_ascii_lowercase().contains("vbaproject"))
@@ -1902,6 +2037,7 @@ fn load_pptx(
     let mut malformed_parts = 0usize;
     let mut truncated_content = false;
     let mut placeholder_defaulted = 0usize;
+    let mut any_timing_or_transition = false;
     let mut shapes_total = 0usize;
     let mut paragraphs_total = 0usize;
     let mut text_bytes_total = 0usize;
@@ -1938,11 +2074,12 @@ fn load_pptx(
             None => HashMap::new(),
         };
 
-        let (builders, issues) = parse_slide_xml(&xml, &theme);
+        let (builders, slide_bg_color, issues) = parse_slide_xml(&xml, &theme);
         if issues.malformed {
             malformed_parts += 1;
         }
         truncated_content |= issues.truncated;
+        any_timing_or_transition |= issues.has_timing_or_transition;
 
         // Count renderable shapes without their own transform up front so
         // default placeholder bands can share the slide instead of all
@@ -1955,7 +2092,8 @@ fn load_pptx(
                     .any(|p| p.runs.iter().any(|r| !r.text.trim().is_empty()))
                     || !b.table_rows.is_empty()
                     || b.image_rid.is_some()
-                    || b.fill_color.is_some())
+                    || b.fill_color.is_some()
+                    || b.border_color.is_some())
         };
         let missing_body_count = builders
             .iter()
@@ -2104,8 +2242,13 @@ fn load_pptx(
                     image_shapes_total += 1;
                 }
             }
-            if !has_text && !is_table && image_data_uri.is_none() && b.fill_color.is_none() {
-                continue; // empty placeholder / decorative shape without fill
+            if !has_text
+                && !is_table
+                && image_data_uri.is_none()
+                && b.fill_color.is_none()
+                && b.border_color.is_none()
+            {
+                continue; // empty placeholder / decorative shape without fill or border
             }
             let kind = if is_table {
                 "table"
@@ -2134,6 +2277,11 @@ fn load_pptx(
             };
             apply_text_fit(&mut b.paragraphs, &b.body, x, w, slide_w, &theme);
             shapes_total += 1;
+            let border_width_pt = if b.border_color.is_some() {
+                b.border_width_pt.or(Some(1.0))
+            } else {
+                None
+            };
             shapes.push(PptShape {
                 kind: kind.to_string(),
                 x,
@@ -2144,6 +2292,9 @@ fn load_pptx(
                 image_data_uri,
                 table_rows: b.table_rows,
                 fill_color: b.fill_color,
+                border_color: b.border_color,
+                border_width_pt,
+                shape_preset: b.shape_preset,
                 wrap_none: b.body.wrap_none,
                 anchor: b.body.anchor.clone(),
                 inset_l: (b.body.inset_l as f64 / slide_w as f64).clamp(0.0, 0.25),
@@ -2171,7 +2322,11 @@ fn load_pptx(
             }
         }
 
-        slides.push(PptSlide { shapes, notes });
+        slides.push(PptSlide {
+            shapes,
+            notes,
+            background_color: slide_bg_color,
+        });
     }
 
     if total_slides > MAX_SLIDES || slides_truncated_by_xml_cap {
@@ -2213,17 +2368,37 @@ fn load_pptx(
         return Err("该 .pptx 没有可读取的幻灯片".to_string());
     }
 
+    let load_truncated = total_slides > MAX_SLIDES
+        || slides_truncated_by_xml_cap
+        || truncated_content
+        || skipped_images > 0;
+    let has_unsupported_features = !is_liteoffice_native
+        || has_advanced_parts
+        || any_timing_or_transition
+        || placeholder_defaulted > 0;
+    let final_notice = match notice {
+        Some(n) => Some(n),
+        None if source_format == "pptx" && (!is_liteoffice_native || load_truncated) => Some(
+            "已按查看模式打开演示文稿；支持全屏放映与编辑（编辑后保存默认建议另存为，以保留原稿的母版/动画等高级特性）。"
+                .to_string(),
+        ),
+        None => None,
+    };
+
     Ok(PptDocumentData {
         path: Some(display_path.to_string_lossy().into_owned()),
         file_name: extract_file_name(display_path),
         source_format: source_format.to_string(),
         mode: mode.to_string(),
-        notice,
+        notice: final_notice,
         slide_width_emu: slide_w,
         slide_height_emu: slide_h,
         slides,
         file_modified_ms: file_modified_ms(display_path),
         warnings,
+        is_liteoffice_native,
+        has_unsupported_features,
+        load_truncated,
     })
 }
 
@@ -2439,7 +2614,7 @@ fn open_ppt_inner(path: String) -> Result<PptDocumentData, String> {
             &path,
             "pptx",
             "pptx_native",
-            Some("演示文稿为只读查看与打印模式，暂不支持编辑保存。".to_string()),
+            None,
             Vec::new(),
         ),
         "ppt" => {
@@ -2454,7 +2629,7 @@ fn open_ppt_inner(path: String) -> Result<PptDocumentData, String> {
                         "ppt",
                         "ppt_converted",
                         Some(
-                            "已通过本机 Office 转换引擎加载 .ppt（宏已禁用）；只读查看与打印。"
+                            "已通过本机 Office 转换引擎加载 .ppt（宏已禁用）；支持查看、全屏放映与编辑，保存时需另存为 .pptx。"
                                 .to_string(),
                         ),
                         warnings,
@@ -2541,7 +2716,7 @@ mod tests {
 
     #[test]
     fn parse_slide_shapes_text_and_image() {
-        let (shapes, issues) = parse_slide_xml(SLIDE1.as_bytes(), &ThemeFonts::default());
+        let (shapes, _, issues) = parse_slide_xml(SLIDE1.as_bytes(), &ThemeFonts::default());
         assert!(!issues.malformed);
         assert_eq!(shapes.len(), 3);
         let title = &shapes[0];
@@ -2570,7 +2745,7 @@ mod tests {
             text_shape("Fallback版"),
             text_shape("普通形状")
         ));
-        let (shapes, issues) = parse_slide_xml(xml.as_bytes(), &ThemeFonts::default());
+        let (shapes, _, issues) = parse_slide_xml(xml.as_bytes(), &ThemeFonts::default());
         assert!(!issues.malformed);
         assert_eq!(shape_texts(&shapes), vec!["Choice版", "普通形状"]);
     }
@@ -2580,7 +2755,7 @@ mod tests {
         let xml = slide_xml(
             r#"<p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="1000000" cy="500000"/></a:xfrm></p:spPr><p:txBody><a:p><a:r><a:t>第一行</a:t></a:r><a:br/><a:r><a:t>第二行</a:t></a:r></a:p></p:txBody></p:sp>"#,
         );
-        let (shapes, _) = parse_slide_xml(xml.as_bytes(), &ThemeFonts::default());
+        let (shapes, _, _) = parse_slide_xml(xml.as_bytes(), &ThemeFonts::default());
         assert_eq!(shape_texts(&shapes).join(""), "第一行\n第二行");
     }
 
@@ -2589,7 +2764,7 @@ mod tests {
         let xml = slide_xml(
             r#"<p:sp><p:spPr><a:xfrm><a:off x="999999999999" y="-999999999999"/><a:ext cx="999999999999" cy="500000"/></a:xfrm></p:spPr><p:txBody><a:p><a:pPr lvl="99"/><a:r><a:rPr sz="999999"/><a:t>大</a:t></a:r></a:p></p:txBody></p:sp>"#,
         );
-        let (shapes, _) = parse_slide_xml(xml.as_bytes(), &ThemeFonts::default());
+        let (shapes, _, _) = parse_slide_xml(xml.as_bytes(), &ThemeFonts::default());
         assert_eq!(shapes[0].x, MAX_COORD_EMU);
         assert_eq!(shapes[0].y, -MAX_COORD_EMU);
         assert_eq!(shapes[0].w, MAX_COORD_EMU);
@@ -2604,9 +2779,9 @@ mod tests {
     fn malformed_slide_xml_is_flagged_not_swallowed() {
         let xml = slide_xml(&text_shape("完整"));
         let truncated = &xml.as_bytes()[..xml.len() - 30];
-        let (_, issues) = parse_slide_xml(truncated, &ThemeFonts::default());
+        let (_, _, issues) = parse_slide_xml(truncated, &ThemeFonts::default());
         assert!(issues.malformed);
-        let (_, issues) = parse_slide_xml(b"<p:sld><p:sp><unclosed", &ThemeFonts::default());
+        let (_, _, issues) = parse_slide_xml(b"<p:sld><p:sp><unclosed", &ThemeFonts::default());
         assert!(issues.malformed);
     }
 
@@ -2624,7 +2799,7 @@ mod tests {
             r#"<p:graphicFrame><p:xfrm><a:off x="0" y="0"/><a:ext cx="1000000" cy="500000"/></p:xfrm><a:graphic><a:graphicData><a:tbl>{}</a:tbl></a:graphicData></a:graphic></p:graphicFrame>"#,
             rows
         ));
-        let (shapes, issues) = parse_slide_xml(xml.as_bytes(), &ThemeFonts::default());
+        let (shapes, _, issues) = parse_slide_xml(xml.as_bytes(), &ThemeFonts::default());
         assert_eq!(shapes[0].table_rows.len(), MAX_TABLE_ROWS_PER_SHAPE);
         assert!(issues.truncated);
     }
@@ -2929,7 +3104,7 @@ mod tests {
         let xml = slide_xml(
             r#"<p:sp><p:spPr><a:xfrm><a:off x="-609600" y="365125"/><a:ext cx="13411200" cy="914400"/></a:xfrm></p:spPr><p:txBody><a:bodyPr wrap="none" anchor="ctr" lIns="0" tIns="0" rIns="0" bIns="0"><a:normAutofit fontScale="70000" lnSpcReduction="20000"/></a:bodyPr><a:p><a:pPr algn="ctr"><a:lnSpc><a:spcPct val="120000"/></a:lnSpc><a:defRPr sz="2000"><a:ea typeface="宋体"/></a:defRPr></a:pPr><a:r><a:rPr lang="zh-CN" sz="3200"><a:latin typeface="Calibri"/><a:ea typeface="SimSun"/></a:rPr><a:t>河南信儒实业集团有限公司  河南颐城科技生活服务有限公司</a:t></a:r><a:r><a:t>继承</a:t></a:r></a:p></p:txBody></p:sp>"#,
         );
-        let (shapes, issues) = parse_slide_xml(xml.as_bytes(), &ThemeFonts::default());
+        let (shapes, _, issues) = parse_slide_xml(xml.as_bytes(), &ThemeFonts::default());
         assert!(!issues.malformed);
         let shape = &shapes[0];
         assert!(shape.body.wrap_none);
@@ -2956,6 +3131,7 @@ mod tests {
                 text: "河南信儒实业集团有限公司河南颐城科技生活服务有限公司战略合作".to_string(),
                 bold: false,
                 italic: false,
+                underline: false,
                 font_size: Some(48.0),
                 color: None,
                 latin_font: None,
@@ -3013,7 +3189,7 @@ mod tests {
         let xml = slide_xml(
             r#"<p:sp><p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="5000000" cy="1000000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:lstStyle><a:lvl1pPr algn="ctr"><a:defRPr sz="2800" b="1"><a:latin typeface="+mj-lt"/><a:ea typeface="+mj-ea"/></a:defRPr></a:lvl1pPr></a:lstStyle><a:p><a:r><a:t>主题标题</a:t></a:r></a:p></p:txBody></p:sp>"#,
         );
-        let (shapes, _) = parse_slide_xml(xml.as_bytes(), &theme);
+        let (shapes, _, _) = parse_slide_xml(xml.as_bytes(), &theme);
         let para = &shapes[0].paragraphs[0];
         assert_eq!(para.align.as_deref(), Some("center"));
         let run = &para.runs[0];
@@ -3031,7 +3207,7 @@ mod tests {
         let xml = slide_xml(
             r#"<p:grpSp><p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="6096000" cy="3429000"/><a:chOff x="0" y="0"/><a:chExt cx="12192000" cy="6858000"/></a:xfrm></p:grpSpPr><p:sp><p:spPr><a:xfrm><a:off x="6096000" y="0"/><a:ext cx="6096000" cy="1000000"/></a:xfrm></p:spPr><p:txBody><a:bodyPr/><a:p><a:r><a:rPr sz="3200"/><a:t>组内文字</a:t></a:r></a:p></p:txBody></p:sp></p:grpSp>"#,
         );
-        let (shapes, issues) = parse_slide_xml(xml.as_bytes(), &ThemeFonts::default());
+        let (shapes, _, issues) = parse_slide_xml(xml.as_bytes(), &ThemeFonts::default());
         assert!(!issues.malformed);
         assert_eq!(shapes.len(), 1);
         assert_eq!(shapes[0].x, 3_048_000);
@@ -3066,5 +3242,37 @@ mod tests {
         let data = load_bytes(build_pptx(&slide, "", &[]), "malformed");
         assert_eq!(data.slides.len(), 1);
         assert!(data.warnings.iter().any(|w| w.contains("XML 损坏")));
+    }
+
+    #[test]
+    fn ppt_parse_preserves_bg_and_border_separately() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+<p:cSld>
+  <p:bg><p:bgPr><a:solidFill><a:srgbClr val="1E293B"/></a:solidFill></p:bgPr></p:bg>
+  <p:spTree>
+    <p:sp>
+      <p:spPr>
+        <a:xfrm><a:off x="1000000" y="1000000"/><a:ext cx="3000000" cy="2000000"/></a:xfrm>
+        <a:prstGeom prst="roundRect"><a:avLst/></a:prstGeom>
+        <a:solidFill><a:srgbClr val="EFF6FF"/></a:solidFill>
+        <a:ln w="25400"><a:solidFill><a:srgbClr val="2563EB"/></a:solidFill></a:ln>
+      </p:spPr>
+      <p:txBody><a:bodyPr/><a:p><a:r><a:rPr sz="2000" u="sng"><a:solidFill><a:srgbClr val="0F172A"/></a:solidFill></a:rPr><a:t>卡片</a:t></a:r></a:p></p:txBody>
+    </p:sp>
+  </p:spTree>
+</p:cSld>
+</p:sld>"#;
+        let (shapes, bg, issues) = parse_slide_xml(xml.as_bytes(), &ThemeFonts::default());
+        assert!(!issues.malformed);
+        assert_eq!(bg.as_deref(), Some("#1E293B"));
+        assert_eq!(shapes.len(), 1);
+        assert_eq!(shapes[0].shape_preset.as_deref(), Some("roundRect"));
+        assert_eq!(shapes[0].fill_color.as_deref(), Some("#EFF6FF"));
+        assert_eq!(shapes[0].border_color.as_deref(), Some("#2563EB"));
+        assert!((shapes[0].border_width_pt.unwrap() - 2.0).abs() < 1e-6);
+        let run = &shapes[0].paragraphs[0].runs[0];
+        assert!(run.underline);
+        assert_eq!(run.color.as_deref(), Some("#0F172A"));
     }
 }

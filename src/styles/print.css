@@ -21,7 +21,10 @@
   .word-subbar,
   .md-subbar,
   .ppt-subbar,
+  .ppt-prop-bar,
   .ppt-thumbs,
+  .ppt-notes-bar,
+  .ppt-slideshow-overlay,
   .md-toc-pane,
   .md-editor-pane,
   .modal-backdrop,
@@ -180,7 +183,8 @@
 
   /* PowerPoint print surface: one slide per page */
   .ppt-workspace,
-  .ppt-body {
+  .ppt-body,
+  .ppt-main-col {
     display: block !important;
     height: auto !important;
     overflow: visible !important;

@@ -74,6 +74,8 @@ pub fn run() {
             commands::word::patch_docx_blocks,
             commands::word::create_docx,
             commands::ppt::open_ppt,
+            commands::ppt_writer::save_pptx,
+            commands::ppt_writer::read_ppt_image,
             commands::markdown::open_markdown,
             commands::markdown::save_markdown,
             commands::printer::list_printers,

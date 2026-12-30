@@ -131,6 +131,7 @@ export interface PptRun {
   text: string;
   bold: boolean;
   italic: boolean;
+  underline?: boolean;
   font_size?: number | null;
   color?: string | null;
   latin_font?: string | null;
@@ -156,6 +157,9 @@ export interface PptShape {
   image_data_uri?: string | null;
   table_rows: string[][];
   fill_color?: string | null;
+  border_color?: string | null;
+  border_width_pt?: number | null;
+  shape_preset?: "rect" | "roundRect" | "ellipse" | null;
   wrap_none?: boolean;
   anchor?: string | null;
   inset_l?: number;
@@ -167,19 +171,39 @@ export interface PptShape {
 export interface PptSlide {
   shapes: PptShape[];
   notes?: string | null;
+  background_color?: string | null;
 }
 
 export interface PptDocumentData {
   path: string | null;
   file_name: string;
   source_format: "pptx" | "ppt";
-  mode: "pptx_native" | "ppt_converted";
+  mode: "pptx_native" | "ppt_converted" | "new_ppt";
   notice?: string | null;
   slide_width_emu: number;
   slide_height_emu: number;
   slides: PptSlide[];
   file_modified_ms?: number | null;
   warnings?: string[];
+  is_liteoffice_native?: boolean;
+  has_unsupported_features?: boolean;
+  load_truncated?: boolean;
+}
+
+export interface SavePptxRequest {
+  target_path: string;
+  slide_width_emu: number;
+  slide_height_emu: number;
+  slides: PptSlide[];
+  expected_modified_ms?: number | null;
+  force_overwrite?: boolean;
+}
+
+export interface PptImageData {
+  data_uri: string;
+  width: number;
+  height: number;
+  mime: string;
 }
 
 export interface MarkdownDocumentData {
@@ -264,29 +288,47 @@ export async function pickOpenFile(): Promise<string | null> {
 
 export async function pickSaveFile(
   defaultName: string,
-  kind: "xlsx" | "csv" | "docx" | "md"
+  kind: "xlsx" | "csv" | "docx" | "md" | "pptx"
 ): Promise<string | null> {
   if (!isTauriRuntime()) return null;
   const { save } = await import("@tauri-apps/plugin-dialog");
   const filters =
     kind === "docx"
       ? [{ name: "Word 文档 (*.docx)", extensions: ["docx"] }]
-      : kind === "md"
-        ? [{ name: "Markdown 文档 (*.md)", extensions: ["md"] }]
-        : kind === "csv"
-          ? [
-              { name: "CSV 表格 (*.csv)", extensions: ["csv"] },
-              { name: "Excel 工作簿 (*.xlsx)", extensions: ["xlsx"] },
-            ]
-          : [
-              { name: "Excel 工作簿 (*.xlsx)", extensions: ["xlsx"] },
-              { name: "CSV 表格 (*.csv)", extensions: ["csv"] },
-            ];
+      : kind === "pptx"
+        ? [{ name: "PowerPoint 演示文稿 (*.pptx)", extensions: ["pptx"] }]
+        : kind === "md"
+          ? [{ name: "Markdown 文档 (*.md)", extensions: ["md"] }]
+          : kind === "csv"
+            ? [
+                { name: "CSV 表格 (*.csv)", extensions: ["csv"] },
+                { name: "Excel 工作簿 (*.xlsx)", extensions: ["xlsx"] },
+              ]
+            : [
+                { name: "Excel 工作簿 (*.xlsx)", extensions: ["xlsx"] },
+                { name: "CSV 表格 (*.csv)", extensions: ["csv"] },
+              ];
   return save({
     defaultPath: defaultName,
     title: "保存文件",
     filters,
   });
+}
+
+export async function pickImageFile(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const selected = await open({
+    multiple: false,
+    title: "插入图片",
+    filters: [
+      {
+        name: "图片文件",
+        extensions: ["png", "jpg", "jpeg", "gif", "bmp", "webp"],
+      },
+    ],
+  });
+  return typeof selected === "string" ? selected : null;
 }
 
 export async function openSpreadsheet(path: string): Promise<SpreadsheetData> {
@@ -351,6 +393,14 @@ export async function createDocx(params: {
 
 export async function openPpt(path: string): Promise<PptDocumentData> {
   return callInvoke<PptDocumentData>("open_ppt", { path });
+}
+
+export async function savePptx(req: SavePptxRequest): Promise<SaveResult> {
+  return callInvoke<SaveResult>("save_pptx", { req });
+}
+
+export async function readPptImage(path: string): Promise<PptImageData> {
+  return callInvoke<PptImageData>("read_ppt_image", { path });
 }
 
 export async function openMarkdown(path: string): Promise<MarkdownDocumentData> {
@@ -454,6 +504,33 @@ export async function windowIsMaximized(): Promise<boolean> {
   if (!isTauriRuntime()) return false;
   const { getCurrentWindow } = await import("@tauri-apps/api/window");
   return getCurrentWindow().isMaximized();
+}
+
+export async function windowSetFullscreen(fullscreen: boolean): Promise<void> {
+  if (isTauriRuntime()) {
+    const { getCurrentWindow } = await import("@tauri-apps/api/window");
+    await getCurrentWindow().setFullscreen(fullscreen);
+    return;
+  }
+  try {
+    if (fullscreen) {
+      if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
+        await document.documentElement.requestFullscreen();
+      }
+    } else if (document.fullscreenElement && document.exitFullscreen) {
+      await document.exitFullscreen();
+    }
+  } catch {
+    // Web Fullscreen API may reject without user gesture or in sandboxed preview
+  }
+}
+
+export async function windowIsFullscreen(): Promise<boolean> {
+  if (isTauriRuntime()) {
+    const { getCurrentWindow } = await import("@tauri-apps/api/window");
+    return getCurrentWindow().isFullscreen();
+  }
+  return Boolean(document.fullscreenElement);
 }
 
 export async function onWindowResized(cb: () => void): Promise<() => void> {

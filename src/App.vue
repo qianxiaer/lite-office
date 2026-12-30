@@ -17,6 +17,7 @@ import {
   FileSpreadsheet,
   FileText,
   Minus,
+  Presentation,
   Save,
   SaveAll,
   Square,
@@ -45,6 +46,7 @@ const UpdateModal = defineAsyncComponent(
 type WordWorkspaceInstance = InstanceType<typeof WordWorkspace>;
 type ExcelEditorInstance = InstanceType<typeof ExcelEditor>;
 type MarkdownWorkspaceInstance = InstanceType<typeof MarkdownWorkspace>;
+type PptWorkspaceInstance = InstanceType<typeof PptWorkspace>;
 import {
   applyUpdateAndRestart,
   cancelUpdateDownload,
@@ -67,6 +69,7 @@ import {
   pickSaveFile,
   registerFileAssociations,
   saveMarkdown,
+  savePptx,
   saveSpreadsheet,
   subscribeCloseRequested,
   subscribeFileDrop,
@@ -130,6 +133,7 @@ const busyMsg = ref<string | null>(null);
 const wordRefs = new Map<string, WordWorkspaceInstance>();
 const excelRefs = new Map<string, ExcelEditorInstance>();
 const markdownRefs = new Map<string, MarkdownWorkspaceInstance>();
+const pptRefs = new Map<string, PptWorkspaceInstance>();
 const savingTabs = ref<Set<string>>(new Set());
 const printArmedTabId = ref<string | null>(null);
 
@@ -144,6 +148,10 @@ function setExcelRef(id: string, el: unknown) {
 function setMarkdownRef(id: string, el: unknown) {
   if (el) markdownRefs.set(id, el as MarkdownWorkspaceInstance);
   else markdownRefs.delete(id);
+}
+function setPptRef(id: string, el: unknown) {
+  if (el) pptRefs.set(id, el as PptWorkspaceInstance);
+  else pptRefs.delete(id);
 }
 
 // A ref (not reactive) so the modal's v-model replacement actually applies.
@@ -224,6 +232,15 @@ function answerConfirm(choice: "save" | "discard" | "cancel") {
   confirmState.value = null;
   state?.resolve(choice);
 }
+
+watch(activeTabId, (_nextId, prevId) => {
+  if (prevId) {
+    const prevPpt = pptRefs.get(prevId);
+    if (prevPpt?.isSlideshowActive()) {
+      prevPpt.exitSlideshow();
+    }
+  }
+});
 
 // Dynamic window title follows the active tab.
 watch(
@@ -520,6 +537,123 @@ function handleNewMarkdown() {
   activeTabId.value = id;
 }
 
+function handleNewPpt() {
+  const data: PptDocumentData = {
+    path: null,
+    file_name: uniqueNewTitle("新建演示文稿", "pptx"),
+    source_format: "pptx",
+    mode: "new_ppt",
+    notice: null,
+    slide_width_emu: 12_192_000,
+    slide_height_emu: 6_858_000,
+    is_liteoffice_native: true,
+    has_unsupported_features: false,
+    load_truncated: false,
+    slides: [
+      {
+        background_color: null,
+        notes: null,
+        shapes: [
+          {
+            kind: "text",
+            x: 0.08,
+            y: 0.28,
+            w: 0.84,
+            h: 0.2,
+            fill_color: null,
+            border_color: null,
+            border_width_pt: null,
+            shape_preset: "rect",
+            wrap_none: false,
+            anchor: "middle",
+            inset_l: 0.01,
+            inset_t: 0.01,
+            inset_r: 0.01,
+            inset_b: 0.01,
+            table_rows: [],
+            image_data_uri: null,
+            paragraphs: [
+              {
+                align: "center",
+                level: 0,
+                line_spacing: 1.25,
+                space_before_pt: 0,
+                space_after_pt: 6,
+                runs: [
+                  {
+                    text: "双击输入演示文稿标题",
+                    bold: true,
+                    italic: false,
+                    underline: false,
+                    font_size: 40,
+                    color: "#0F172A",
+                    latin_font: "Arial",
+                    east_asian_font: "Microsoft YaHei",
+                  },
+                ],
+              },
+            ],
+          },
+          {
+            kind: "text",
+            x: 0.14,
+            y: 0.52,
+            w: 0.72,
+            h: 0.12,
+            fill_color: null,
+            border_color: null,
+            border_width_pt: null,
+            shape_preset: "rect",
+            wrap_none: false,
+            anchor: "middle",
+            inset_l: 0.01,
+            inset_t: 0.01,
+            inset_r: 0.01,
+            inset_b: 0.01,
+            table_rows: [],
+            image_data_uri: null,
+            paragraphs: [
+              {
+                align: "center",
+                level: 0,
+                line_spacing: 1.25,
+                space_before_pt: 0,
+                space_after_pt: 0,
+                runs: [
+                  {
+                    text: "副标题或汇报人信息",
+                    bold: false,
+                    italic: false,
+                    underline: false,
+                    font_size: 20,
+                    color: "#475569",
+                    latin_font: "Arial",
+                    east_asian_font: "Microsoft YaHei",
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+    file_modified_ms: null,
+    warnings: [],
+  };
+  const id = `tab-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  tabs.value.push({
+    id,
+    kind: "ppt",
+    title: data.file_name,
+    path: null,
+    dirty: false,
+    version: 0,
+    stats: "",
+    ppt: data,
+  });
+  activeTabId.value = id;
+}
+
 function markTabDirty(tab: OfficeTab, dirty: boolean) {
   if (dirty) tab.version++;
   tab.dirty = dirty;
@@ -536,9 +670,94 @@ async function saveTab(tab: OfficeTab, forceSaveAs = false): Promise<boolean> {
   savingTabs.value.add(tab.id);
   savingTabs.value = new Set(savingTabs.value);
   try {
-    if (tab.kind === "ppt") {
-      toast("演示文稿为只读查看模式，暂不支持编辑保存。", "info");
-      return false;
+    if (tab.kind === "ppt" && tab.ppt) {
+      const pptView = pptRefs.get(tab.id);
+      if (!pptView) {
+        toast("演示文稿编辑器尚未就绪，请稍后再保存", "error");
+        return false;
+      }
+      const snapshotVersion = tab.version;
+      const payload = pptView.getSavePayload();
+
+      let needSaveAs = forceSaveAs || !tab.path || tab.ppt.source_format === "ppt";
+      if (
+        !needSaveAs &&
+        tab.path &&
+        (tab.ppt.has_unsupported_features || tab.ppt.load_truncated)
+      ) {
+        const preferSaveAs = window.confirm(
+          "该演示文稿来自外部程序（可能包含未建模的母版、动画、图表或截断内容）。为避免覆盖破坏原稿高级特性，建议另存为新 .pptx 文件。\n\n确定 = 另存为新文件（推荐）\n取消 = 进入覆盖确认"
+        );
+        if (preferSaveAs) {
+          needSaveAs = true;
+        } else {
+          const confirmOverwrite = window.confirm(
+            "确定要直接覆盖原文件吗？（原文件中未建模的高级特效与母版将被移除）"
+          );
+          if (!confirmOverwrite) return false;
+        }
+      }
+
+      let targetPath = tab.path;
+      if (needSaveAs) {
+        const defaultBase = tab.title.replace(/\.(pptx|ppt)$/i, "");
+        const picked = await pickSaveFile(`${defaultBase}.pptx`, "pptx");
+        if (!picked) return false;
+        targetPath = picked;
+      }
+      if (!targetPath) return false;
+      if (needSaveAs && targetOpenInOtherTab(tab, targetPath)) {
+        toast("该文件已在另一个标签页打开，请先关闭那个标签再另存为覆盖它。", "error");
+        return false;
+      }
+
+      const expectedModified = needSaveAs ? null : tab.ppt.file_modified_ms ?? null;
+      busyMsg.value = "正在保存演示文稿...";
+      const doSavePpt = (forceOverwrite: boolean) =>
+        savePptx({
+          target_path: targetPath as string,
+          slide_width_emu: payload.slide_width_emu,
+          slide_height_emu: payload.slide_height_emu,
+          slides: payload.slides,
+          expected_modified_ms: expectedModified,
+          force_overwrite: forceOverwrite || needSaveAs,
+        });
+
+      let result;
+      try {
+        result = await doSavePpt(false);
+      } catch (err) {
+        if (
+          errText(err).startsWith("EXTERNAL_MODIFIED") &&
+          window.confirm(
+            "该文件在打开后已被其他程序修改（或已删除/移动），继续保存会覆盖那些修改。确定继续吗？"
+          )
+        ) {
+          result = await doSavePpt(true);
+        } else {
+          throw err;
+        }
+      }
+
+      const savedPath = result.path || targetPath;
+      const fileName = savedPath.split(/[\\/]/).pop() || tab.title;
+      tab.path = savedPath;
+      tab.title = fileName;
+      tab.ppt.path = savedPath;
+      tab.ppt.file_name = fileName;
+      tab.ppt.source_format = "pptx";
+      tab.ppt.mode = "pptx_native";
+      tab.ppt.notice = null;
+      tab.ppt.is_liteoffice_native = true;
+      tab.ppt.has_unsupported_features = false;
+      tab.ppt.load_truncated = false;
+      tab.ppt.file_modified_ms = result.file_modified_ms ?? null;
+      pptView.markSaved();
+      if (tab.version === snapshotVersion) tab.dirty = false;
+      recordRecent(savedPath, fileName, "ppt");
+      for (const warning of result.warnings || []) toast(warning, "info");
+      toast(`已保存：${fileName}`, "success");
+      return true;
     }
     if (tab.kind === "excel" && tab.excel) {
       excelRefs.get(tab.id)?.finishPendingEdit();
@@ -946,7 +1165,8 @@ const printRangeText = computed(() => {
     return "打印内容：按排版渲染后的完整 Markdown 文档。";
   }
   if (tab.kind === "ppt") {
-    return `打印内容：全部 ${tab.ppt?.slides.length ?? 0} 页幻灯片，每页一张纸（近似版式）。`;
+    const count = pptRefs.get(tab.id)?.getSlideCount() ?? tab.ppt?.slides.length ?? 0;
+    return `打印内容：全部 ${count} 页幻灯片，每页一张纸（按当前最新内容）。`;
   }
   const word = wordRefs.get(tab.id);
   return word?.printUsesDraft
@@ -994,6 +1214,8 @@ async function executePrint() {
     await wordRefs.get(tab.id)?.prepareForPrint();
   } else if (tab.kind === "markdown") {
     markdownRefs.get(tab.id)?.flushPreviewForPrint();
+  } else if (tab.kind === "ppt") {
+    pptRefs.get(tab.id)?.prepareForPrint();
   }
   // Mount the print table only now, wait for it to render, then print.
   printArmedTabId.value = tab.id;
@@ -1011,6 +1233,9 @@ async function executePrint() {
 }
 
 function onGlobalKeydown(e: KeyboardEvent) {
+  if (activeTab.value?.kind === "ppt" && pptRefs.get(activeTab.value.id)?.isSlideshowActive()) {
+    return;
+  }
   if (e.key === "Escape") {
     if (confirmState.value) answerConfirm("cancel");
     else if (printModalOpen.value) printModalOpen.value = false;
@@ -1021,6 +1246,11 @@ function onGlobalKeydown(e: KeyboardEvent) {
     return;
   }
   if (confirmState.value || printModalOpen.value || defaultAppsModalOpen.value || updateModalOpen.value) return;
+  if (e.key === "F5" && activeTab.value?.kind === "ppt") {
+    e.preventDefault();
+    pptRefs.get(activeTab.value.id)?.startSlideshow(e.shiftKey);
+    return;
+  }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "o") {
     e.preventDefault();
     handleOpenDialog();
@@ -1381,6 +1611,10 @@ onBeforeUnmount(() => {
           <FileText :size="15" style="color: var(--accent-word)" />
           文档
         </button>
+        <button class="btn" @click="handleNewPpt" title="新建 PowerPoint 演示文稿">
+          <Presentation :size="15" style="color: var(--accent-ppt)" />
+          演示
+        </button>
         <button class="btn" @click="handleNewMarkdown" title="新建 Markdown 笔记">
           <FileCode2 :size="15" style="color: var(--accent-md)" />
           MD
@@ -1487,6 +1721,7 @@ onBeforeUnmount(() => {
         @open-dialog="handleOpenDialog"
         @new-excel="handleNewExcel"
         @new-word="handleNewWord"
+        @new-ppt="handleNewPpt"
         @new-markdown="handleNewMarkdown"
         @open-recent="openFileByPath"
         @clear-recent="clearRecent"
@@ -1516,7 +1751,9 @@ onBeforeUnmount(() => {
           />
           <PptWorkspace
             v-else-if="tab.kind === 'ppt' && tab.ppt"
+            :ref="(el: unknown) => setPptRef(tab.id, el)"
             :data="tab.ppt"
+            @dirty="markTabDirty(tab, $event)"
             @update-stats="tab.stats = $event"
             @notice="toast($event, 'info')"
           />

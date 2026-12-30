@@ -16,6 +16,7 @@ const emit = defineEmits<{
   (e: "open-dialog"): void;
   (e: "new-excel"): void;
   (e: "new-word"): void;
+  (e: "new-ppt"): void;
   (e: "new-markdown"): void;
   (e: "open-recent", path: string): void;
   (e: "clear-recent"): void;
@@ -54,18 +55,20 @@ function formatTime(ts: number): string {
           <span class="fmt-pill excel">.csv</span>
           <span class="fmt-pill word">.docx</span>
           <span class="fmt-pill word">.doc</span>
+          <span class="fmt-pill ppt">.pptx</span>
+          <span class="fmt-pill ppt">.ppt</span>
           <span class="fmt-pill markdown">.md</span>
         </div>
       </div>
 
       <div class="quick-grid">
-        <button class="quick-card" @click="emit('open-dialog')">
+        <button class="quick-card quick-card-wide" @click="emit('open-dialog')">
           <div class="quick-icon neutral">
             <FolderOpen :size="20" />
           </div>
           <div class="quick-body">
             <div class="quick-title">打开本地文件</div>
-            <div class="quick-desc">Ctrl+O 快速浏览并打开</div>
+            <div class="quick-desc">Ctrl+O 快速浏览并打开（表格 / Word / PPT / Markdown）</div>
           </div>
         </button>
 
@@ -86,6 +89,16 @@ function formatTime(ts: number): string {
           <div class="quick-body">
             <div class="quick-title">新建 Word 文档</div>
             <div class="quick-desc">空白 .docx 标准 A4 文档</div>
+          </div>
+        </button>
+
+        <button class="quick-card" @click="emit('new-ppt')">
+          <div class="quick-icon ppt">
+            <Presentation :size="20" />
+          </div>
+          <div class="quick-body">
+            <div class="quick-title">新建演示文稿</div>
+            <div class="quick-desc">空白 .pptx 16:9 幻灯片</div>
           </div>
         </button>
 
@@ -226,6 +239,12 @@ function formatTime(ts: number): string {
   border: 1px solid #bfdbfe;
 }
 
+.fmt-pill.ppt {
+  background: var(--accent-ppt-soft);
+  color: var(--accent-ppt);
+  border: 1px solid #fed7aa;
+}
+
 .fmt-pill.markdown {
   background: var(--accent-md-soft);
   color: var(--accent-md);
@@ -236,6 +255,10 @@ function formatTime(ts: number): string {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
+}
+
+.quick-card-wide {
+  grid-column: 1 / -1;
 }
 
 .quick-card {
@@ -279,6 +302,11 @@ function formatTime(ts: number): string {
 .quick-icon.word {
   background: var(--accent-word-soft);
   color: var(--accent-word);
+}
+
+.quick-icon.ppt {
+  background: var(--accent-ppt-soft);
+  color: var(--accent-ppt);
 }
 
 .quick-icon.markdown {
