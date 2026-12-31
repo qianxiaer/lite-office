@@ -21,6 +21,7 @@ const emit = defineEmits<{
   (e: "update:modelValue", value: PrintConfig): void;
   (e: "refresh-printers"): void;
   (e: "confirm-print"): void;
+  (e: "excel-scale-resolved", scale: number): void;
 }>();
 
 const localCfg = ref<PrintConfig>({ ...props.modelValue });
@@ -70,17 +71,48 @@ const isFlowEstimated = computed(() => {
 const summaryText = computed(() => {
   const orientLabel = localCfg.value.orientation === "landscape" ? "横向" : "纵向";
   const marginLabel =
-    localCfg.value.margin === "narrow"
-      ? "窄边距"
-      : localCfg.value.margin === "wide"
-        ? "宽边距"
-        : "标准边距";
+    localCfg.value.margin === "sheet"
+      ? "原表边距"
+      : localCfg.value.margin === "narrow"
+        ? "窄边距"
+        : localCfg.value.margin === "wide"
+          ? "宽边距"
+          : "标准边距";
   const pageCount =
     parsedRange.value.valid && parsedRange.value.pages
       ? `${parsedRange.value.pages.size} / ${previewTotalPages.value} 页`
       : `共 ${previewTotalPages.value} 页`;
   return `${localCfg.value.paperSize} ${orientLabel} · ${marginLabel} · ${pageCount}`;
 });
+
+const activeExcelScaleMode = computed(() => {
+  return localCfg.value.excelScaleMode ?? (localCfg.value.fitWidth ? "fit-width" : "percent");
+});
+
+const sheetMarginLabel = computed(() => {
+  const sm = localCfg.value.sheetMarginsMm;
+  if (!sm) return "原表默认边距";
+  return `原表边距（上下 ${sm.top}/${sm.bottom} · 左右 ${sm.left}/${sm.right} mm）`;
+});
+
+function setExcelScaleMode(mode: NonNullable<PrintConfig["excelScaleMode"]>) {
+  onQuickUpdate({
+    excelScaleMode: mode,
+    fitWidth: mode === "fit-width" || mode === "fit-page",
+    excelScalePercent: localCfg.value.excelScalePercent ?? 100,
+  });
+}
+
+function setExcelScalePercent(raw: string) {
+  const num = Number.parseInt(raw, 10);
+  if (!Number.isFinite(num)) return;
+  const clamped = Math.min(200, Math.max(30, num));
+  onQuickUpdate({
+    excelScaleMode: "percent",
+    fitWidth: false,
+    excelScalePercent: clamped,
+  });
+}
 
 function onModalKeydown(e: KeyboardEvent) {
   if (e.key === "Escape" && props.open) emit("close");
@@ -123,6 +155,7 @@ function handlePrint() {
           :doc-title="docTitle"
           @total-pages="previewTotalPages = $event"
           @quick-update="onQuickUpdate"
+          @excel-scale-resolved="emit('excel-scale-resolved', $event)"
         />
 
         <!-- Right: Printers & Page Settings -->
@@ -211,6 +244,9 @@ function handlePrint() {
                 :value="localCfg.margin"
                 @change="update('margin', ($event.target as HTMLSelectElement).value as PrintConfig['margin'])"
               >
+                <option v-if="localCfg.sheetMarginsMm || localCfg.margin === 'sheet'" value="sheet">
+                  {{ sheetMarginLabel }}
+                </option>
                 <option value="normal">标准 (14 mm)</option>
                 <option value="narrow">窄边距 (6 mm)</option>
                 <option value="wide">宽边距 (22 mm)</option>
@@ -274,14 +310,52 @@ function handlePrint() {
               />
               <span>打印行号与列标（A/B/C、1/2/3）</span>
             </label>
-            <label class="checkbox-row">
+            <div class="field" style="margin-top: 2px">
+              <label for="excel-scale-mode-select">缩放模式</label>
+              <select
+                id="excel-scale-mode-select"
+                :value="activeExcelScaleMode"
+                @change="
+                  setExcelScaleMode(
+                    ($event.target as HTMLSelectElement).value as NonNullable<
+                      PrintConfig['excelScaleMode']
+                    >
+                  )
+                "
+              >
+                <option value="fit-width">将所有列调整为一页（一页宽）</option>
+                <option value="fit-page">将工作表调整为一页（1 页宽 × 1 页高）</option>
+                <option value="fit-height">将所有行调整为一页（一页高）</option>
+                <option value="percent">自定义缩放比例</option>
+              </select>
+            </div>
+            <div v-if="activeExcelScaleMode === 'percent'" class="scale-percent-row">
+              <span>缩放比例</span>
+              <div class="scale-percent-input-wrap">
+                <input
+                  type="number"
+                  min="30"
+                  max="200"
+                  step="5"
+                  :value="localCfg.excelScalePercent ?? 100"
+                  aria-label="自定义缩放百分比"
+                  @change="setExcelScalePercent(($event.target as HTMLInputElement).value)"
+                />
+                <span>%</span>
+              </div>
+            </div>
+            <label
+              v-if="previewPayload?.kind === 'excel' && previewPayload.hasPrintArea"
+              class="checkbox-row"
+            >
               <input
                 type="checkbox"
-                :checked="localCfg.fitWidth"
-                @change="update('fitWidth', ($event.target as HTMLInputElement).checked)"
+                :checked="Boolean(localCfg.ignorePrintArea)"
+                @change="update('ignorePrintArea', ($event.target as HTMLInputElement).checked)"
               />
-              <span>横向尽量适应一页宽</span>
+              <span>忽略打印区域（打印全部有内容区域）</span>
             </label>
+            <p class="hint-text">提示：进入系统打印窗口后请保持“缩放：默认 / 100%”，以免与此处缩放叠加。</p>
           </section>
 
           <!-- PPT options -->
@@ -551,6 +625,31 @@ function handlePrint() {
   border-radius: var(--radius-sm);
   background: var(--bg-surface);
   font-size: 12.5px;
+}
+
+.scale-percent-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.scale-percent-input-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.scale-percent-input-wrap input {
+  width: 68px;
+  height: 26px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  font-size: 12.5px;
+  text-align: right;
 }
 
 .range-input:focus {

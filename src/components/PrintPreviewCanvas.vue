@@ -10,8 +10,11 @@ import {
 } from "lucide-vue-next";
 import type { PrintConfig } from "../api/office";
 import {
+  computeExcelPrintScale,
   getPaperMetrics,
   parsePageRange,
+  resolveExcelScaleMode,
+  type ExcelPrintCell,
   type ExcelPrintPreviewPayload,
   type PrintPreviewPayload,
 } from "../utils/printLayout";
@@ -26,6 +29,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: "total-pages", total: number): void;
   (e: "quick-update", patch: Partial<PrintConfig>): void;
+  (e: "excel-scale-resolved", scale: number): void;
 }>();
 
 type ZoomMode = "fit-width" | "fit-page" | "custom";
@@ -43,10 +47,47 @@ const pageRefs = new Map<number, HTMLElement>();
 // Measured pagination slices
 const excelRowPages = ref<number[][]>([]);
 const excelOverflowPct = ref(0);
+const resolvedExcelScale = ref(1);
 const markdownHtmlPages = ref<string[]>([]);
 const wordDraftPages = ref<Array<Array<{ text: string; isHeading: boolean }>>>([]);
 
 const paper = computed(() => getPaperMetrics(props.config));
+
+const activeExcelScale = computed(() => {
+  if (props.payload?.kind !== "excel") return 1;
+  return resolvedExcelScale.value;
+});
+
+const excelTableWidthPx = computed(() => {
+  if (props.payload?.kind !== "excel") return 0;
+  const s = activeExcelScale.value;
+  const headerW = props.config.showHeaders ? 34 : 0;
+  const colsSum = props.payload.colWidths.reduce(
+    (sum, w) => sum + (w > 0 && Number.isFinite(w) ? w : 108),
+    0
+  );
+  return Math.round((headerW + colsSum) * s * 100) / 100;
+});
+
+const excelTableStyle = computed(() => {
+  if (props.payload?.kind !== "excel") return undefined;
+  const s = activeExcelScale.value;
+  return {
+    tableLayout: "fixed" as const,
+    width: `${excelTableWidthPx.value}px`,
+    fontSize: `${(10 * s).toFixed(2)}pt`,
+    "--print-pad-y": `${(2.5 * s).toFixed(2)}px`,
+    "--print-pad-x": `${(4.5 * s).toFixed(2)}px`,
+  };
+});
+
+function excelCellStyle(cell: ExcelPrintCell): Record<string, string | undefined> {
+  if (!cell.fontSizePt) return cell.style;
+  return {
+    ...cell.style,
+    fontSize: `${(cell.fontSizePt * activeExcelScale.value).toFixed(2)}pt`,
+  };
+}
 
 function setPageRef(pageNum: number, el: unknown) {
   if (el instanceof HTMLElement) pageRefs.set(pageNum, el);
@@ -67,7 +108,7 @@ function excelRowStyle(rIdx: number): Record<string, string> | undefined {
   if (props.payload?.kind !== "excel") return undefined;
   const h = props.payload.rowHeights?.[rIdx];
   if (typeof h === "number" && Number.isFinite(h) && h > 0) {
-    return { height: `${Math.round(h)}px` };
+    return { height: `${(h * activeExcelScale.value).toFixed(2)}px` };
   }
   return undefined;
 }
@@ -193,37 +234,67 @@ async function recomputePagination() {
     return;
   }
 
-  await nextTick();
-  const host = measureHostEl.value;
-  if (!host) return;
-
   const maxH = paper.value.innerHeightPx;
   const maxW = paper.value.innerWidthPx;
 
   if (p.kind === "excel") {
-    measureExcel(host, p, maxW, maxH);
-  } else if (p.kind === "markdown") {
+    const initial = computeExcelPrintScale(p.colWidths, p.rowHeights || [], props.config);
+    resolvedExcelScale.value = initial.scale;
+    await nextTick();
+    const host = measureHostEl.value;
+    if (!host) return;
+    await measureExcel(host, p, maxW, maxH, 0);
+    return;
+  }
+
+  await nextTick();
+  const host = measureHostEl.value;
+  if (!host) return;
+
+  if (p.kind === "markdown") {
     measureMarkdown(host, p.html, maxH);
   } else if (p.kind === "word_draft") {
     measureWordDraft(host, p.blocks, maxH);
   }
 }
 
-function measureExcel(
+async function measureExcel(
   host: HTMLElement,
   p: ExcelPrintPreviewPayload,
   maxW: number,
-  maxH: number
+  maxH: number,
+  pass: number
 ) {
   const table = host.querySelector(".measure-excel-table") as HTMLTableElement | null;
   if (!table) {
     excelRowPages.value = [Array.from({ length: p.rows }, (_, i) => i)];
     excelOverflowPct.value = 0;
+    emit("excel-scale-resolved", resolvedExcelScale.value);
     return;
   }
 
-  // Check horizontal overflow when not fitWidth
-  if (!props.config.fitWidth && table.scrollWidth > maxW + 4) {
+  const mode = resolveExcelScaleMode(props.config);
+  const totalH = table.getBoundingClientRect().height;
+  if (
+    pass === 0 &&
+    (mode === "fit-page" || mode === "fit-height") &&
+    totalH > maxH * 0.995 &&
+    resolvedExcelScale.value > 0.25
+  ) {
+    const ratio = (maxH * 0.98) / Math.max(1, totalH);
+    const refined = Math.max(0.25, Math.min(resolvedExcelScale.value, resolvedExcelScale.value * ratio));
+    if (refined < resolvedExcelScale.value - 0.002) {
+      resolvedExcelScale.value = Math.round(refined * 1000) / 1000;
+      await nextTick();
+      await measureExcel(host, p, maxW, maxH, 1);
+      return;
+    }
+  }
+
+  emit("excel-scale-resolved", resolvedExcelScale.value);
+
+  // Check horizontal overflow only when using unscaled/percent mode
+  if (mode === "percent" && table.scrollWidth > maxW + 4) {
     excelOverflowPct.value = Math.round(((table.scrollWidth - maxW) / maxW) * 100);
   } else {
     excelOverflowPct.value = 0;
@@ -233,12 +304,21 @@ function measureExcel(
   const headH = headEl ? headEl.getBoundingClientRect().height : 0;
   const bodyRows = Array.from(table.querySelectorAll("tbody tr")) as HTMLElement[];
 
+  if (
+    (mode === "fit-page" || mode === "fit-height") &&
+    bodyRows.length > 0 &&
+    table.getBoundingClientRect().height <= maxH + 1.5
+  ) {
+    excelRowPages.value = [Array.from({ length: bodyRows.length }, (_, i) => i)];
+    return;
+  }
+
   const pages: number[][] = [];
   let currentRows: number[] = [];
   let usedH = headH;
 
   for (let i = 0; i < bodyRows.length; i++) {
-    const rowH = Math.max(14, bodyRows[i].getBoundingClientRect().height || 22);
+    const rowH = Math.max(8, bodyRows[i].getBoundingClientRect().height || 18);
     if (currentRows.length > 0 && usedH + rowH > maxH) {
       pages.push(currentRows);
       currentRows = [i];
@@ -347,7 +427,10 @@ watch(
     () => props.config.paperSize,
     () => props.config.orientation,
     () => props.config.margin,
+    () => props.config.sheetMarginsMm,
     () => props.config.fitWidth,
+    () => props.config.excelScaleMode,
+    () => props.config.excelScalePercent,
     () => props.config.showGrid,
     () => props.config.showHeaders,
   ],
@@ -495,7 +578,7 @@ const visiblePageNumbers = computed(() => {
       <button
         type="button"
         class="btn btn-xs advice-btn"
-        @click="emit('quick-update', { fitWidth: true })"
+        @click="emit('quick-update', { excelScaleMode: 'fit-width', fitWidth: true })"
       >
         开启适应一页宽
       </button>
@@ -539,11 +622,19 @@ const visiblePageNumbers = computed(() => {
             :style="{
               width: `${paper.widthPx}px`,
               height: `${paper.heightPx}px`,
-              padding: `${paper.marginPx}px`,
+              padding: `${paper.marginTopPx}px ${paper.marginRightPx}px ${paper.marginBottomPx}px ${paper.marginLeftPx}px`,
               transform: `scale(${scaleFactor})`,
             }"
           >
-            <div class="paper-margin-guide" :style="{ inset: `${paper.marginPx}px` }" />
+            <div
+              class="paper-margin-guide"
+              :style="{
+                top: `${paper.marginTopPx}px`,
+                right: `${paper.marginRightPx}px`,
+                bottom: `${paper.marginBottomPx}px`,
+                left: `${paper.marginLeftPx}px`,
+              }"
+            />
             <div v-if="!isPageSelected(pageNum)" class="skip-badge">跳过打印</div>
 
             <!-- PPT Page -->
@@ -575,23 +666,35 @@ const visiblePageNumbers = computed(() => {
             <div v-else-if="payload?.kind === 'excel'" class="paper-flow-clip">
               <table
                 class="excel-print-table preview-excel-table"
-                :class="{ 'show-grid': config.showGrid, 'fit-width': config.fitWidth }"
+                :class="{ 'show-grid': config.showGrid }"
+                :style="excelTableStyle"
               >
+                <colgroup>
+                  <col
+                    v-if="config.showHeaders"
+                    :style="{ width: `${(34 * activeExcelScale).toFixed(2)}px` }"
+                  />
+                  <col
+                    v-for="(w, idx) in payload.colWidths"
+                    :key="idx"
+                    :style="{ width: `${((w > 0 ? w : 108) * activeExcelScale).toFixed(2)}px` }"
+                  />
+                </colgroup>
                 <thead v-if="config.showHeaders">
                   <tr>
                     <th></th>
-                    <th v-for="c in payload.cols" :key="c">{{ colLabel(c - 1) }}</th>
+                    <th v-for="c in payload.cols" :key="c">{{ colLabel((payload.startCol ?? 0) + c - 1) }}</th>
                   </tr>
                 </thead>
                 <tbody>
                   <tr v-for="rIdx in excelRowPages[pageNum - 1] || []" :key="rIdx" :style="excelRowStyle(rIdx)">
-                    <th v-if="config.showHeaders">{{ rIdx + 1 }}</th>
+                    <th v-if="config.showHeaders">{{ (payload.startRow ?? 0) + rIdx + 1 }}</th>
                     <template v-for="(cell, cIdx) in payload.cells[rIdx] || []" :key="cIdx">
                       <td
                         v-if="!cell.hidden"
                         :rowspan="cell.rowSpan"
                         :colspan="cell.colSpan"
-                        :style="cell.style"
+                        :style="excelCellStyle(cell)"
                       >
                         {{ cell.text }}
                       </td>
@@ -645,7 +748,9 @@ const visiblePageNumbers = computed(() => {
     <!-- Bottom estimation note -->
     <div v-if="isEstimatedPagination" class="preview-footnote">
       注：表格与流式文档预览按 {{ config.paperSize }}
-      {{ config.orientation === "landscape" ? "横向" : "纵向" }} 物理尺寸估算分页，最终精确分页以系统打印窗口为准。
+      {{ config.orientation === "landscape" ? "横向" : "纵向" }} 物理尺寸估算分页<span
+        v-if="payload?.kind === 'excel'"
+      >（当前缩放 {{ Math.round(activeExcelScale * 100) }}%）</span>，最终精确分页以系统打印窗口为准。
     </div>
 
     <!-- Hidden offscreen measurement container (exact printable inner width) -->
@@ -658,23 +763,35 @@ const visiblePageNumbers = computed(() => {
       <table
         v-if="payload?.kind === 'excel'"
         class="excel-print-table measure-excel-table"
-        :class="{ 'show-grid': config.showGrid, 'fit-width': config.fitWidth }"
+        :class="{ 'show-grid': config.showGrid }"
+        :style="excelTableStyle"
       >
+        <colgroup>
+          <col
+            v-if="config.showHeaders"
+            :style="{ width: `${(34 * activeExcelScale).toFixed(2)}px` }"
+          />
+          <col
+            v-for="(w, idx) in payload.colWidths"
+            :key="idx"
+            :style="{ width: `${((w > 0 ? w : 108) * activeExcelScale).toFixed(2)}px` }"
+          />
+        </colgroup>
         <thead v-if="config.showHeaders">
           <tr>
             <th></th>
-            <th v-for="c in payload.cols" :key="c">{{ colLabel(c - 1) }}</th>
+            <th v-for="c in payload.cols" :key="c">{{ colLabel((payload.startCol ?? 0) + c - 1) }}</th>
           </tr>
         </thead>
         <tbody>
           <tr v-for="(row, rIdx) in payload.cells" :key="rIdx" :style="excelRowStyle(rIdx)">
-            <th v-if="config.showHeaders">{{ rIdx + 1 }}</th>
+            <th v-if="config.showHeaders">{{ (payload.startRow ?? 0) + rIdx + 1 }}</th>
             <template v-for="(cell, cIdx) in row" :key="cIdx">
               <td
                 v-if="!cell.hidden"
                 :rowspan="cell.rowSpan"
                 :colspan="cell.colSpan"
-                :style="cell.style"
+                :style="excelCellStyle(cell)"
               >
                 {{ cell.text }}
               </td>
@@ -913,22 +1030,18 @@ const visiblePageNumbers = computed(() => {
 .preview-excel-table,
 .measure-excel-table {
   border-collapse: collapse;
+  table-layout: fixed;
   font-size: 10pt;
   color: #000000;
-}
-
-.preview-excel-table.fit-width,
-.measure-excel-table.fit-width {
-  table-layout: auto;
-  width: 100%;
-  font-size: 9pt;
 }
 
 .preview-excel-table th,
 .preview-excel-table td,
 .measure-excel-table th,
 .measure-excel-table td {
-  padding: 4px 6px;
+  padding: var(--print-pad-y, 2.5px) var(--print-pad-x, 4.5px);
+  line-height: 1.25;
+  box-sizing: border-box;
   word-break: break-word;
   vertical-align: middle;
 }

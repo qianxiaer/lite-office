@@ -46,6 +46,19 @@ export interface MergeRange {
   end_col: number;
 }
 
+export interface SheetPageSetup {
+  paper_size?: "A4" | "A5" | "A3" | "Letter" | null;
+  orientation?: "portrait" | "landscape" | null;
+  scale?: number | null;
+  fit_to_page?: boolean;
+  fit_to_width?: number | null;
+  fit_to_height?: number | null;
+  margin_left_mm?: number | null;
+  margin_right_mm?: number | null;
+  margin_top_mm?: number | null;
+  margin_bottom_mm?: number | null;
+}
+
 export interface SheetData {
   name: string;
   rows: number;
@@ -54,6 +67,8 @@ export interface SheetData {
   row_heights?: number[];
   cells: CellEntry[];
   merges: MergeRange[];
+  print_area?: MergeRange | null;
+  page_setup?: SheetPageSetup | null;
   total_rows: number;
   truncated: boolean;
   total_cols?: number;
@@ -251,15 +266,26 @@ export interface SaveMarkdownRequest {
   force_overwrite?: boolean;
 }
 
+export type ExcelScaleMode = "fit-width" | "fit-page" | "fit-height" | "percent";
+
 export interface PrintConfig {
   paperSize: "A4" | "A5" | "A3" | "Letter";
   orientation: "portrait" | "landscape";
-  margin: "normal" | "narrow" | "wide";
+  margin: "normal" | "narrow" | "wide" | "sheet";
   fitWidth: boolean;
+  excelScaleMode?: ExcelScaleMode;
+  excelScalePercent?: number;
+  sheetMarginsMm?: {
+    top: number;
+    right: number;
+    bottom: number;
+    left: number;
+  } | null;
   showGrid: boolean;
   showHeaders: boolean;
   pageRange?: string;
   pptIncludeNotes?: boolean;
+  ignorePrintArea?: boolean;
 }
 
 export const isTauriRuntime = (): boolean => {

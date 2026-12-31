@@ -162,12 +162,17 @@ const printConfig = ref<PrintConfig>({
   orientation: "portrait",
   margin: "normal",
   fitWidth: true,
+  excelScaleMode: "fit-width",
+  excelScalePercent: 100,
+  sheetMarginsMm: null,
   showGrid: true,
   showHeaders: false,
   pageRange: "",
   pptIncludeNotes: false,
+  ignorePrintArea: false,
 });
 const printPreviewPayload = ref<PrintPreviewPayload | null>(null);
+const resolvedExcelPrintScale = ref<number | undefined>(undefined);
 
 interface ToastItem {
   id: number;
@@ -1156,11 +1161,73 @@ async function openPrintModal() {
     toast("请先打开一个表格或文档后再打印", "info");
     return;
   }
-  // Reset per-open pageRange so switching from a long deck to a 1-page doc won't fail range check.
-  printConfig.value = { ...printConfig.value, pageRange: "" };
+  resolvedExcelPrintScale.value = undefined;
+  if (tab.kind === "excel") {
+    const ps = excelRefs.get(tab.id)?.getSheetPageSetup() ?? null;
+    const hasMargins = Boolean(
+      ps &&
+        (ps.margin_top_mm != null ||
+          ps.margin_right_mm != null ||
+          ps.margin_bottom_mm != null ||
+          ps.margin_left_mm != null)
+    );
+    const sheetMarginsMm = hasMargins
+      ? {
+          top: ps?.margin_top_mm ?? 14,
+          right: ps?.margin_right_mm ?? 14,
+          bottom: ps?.margin_bottom_mm ?? 14,
+          left: ps?.margin_left_mm ?? 14,
+        }
+      : null;
+
+    let excelScaleMode: NonNullable<PrintConfig["excelScaleMode"]> = "fit-width";
+    let excelScalePercent = 100;
+    let fitWidth = true;
+    if (ps?.fit_to_page) {
+      const fw = ps.fit_to_width ?? 1;
+      const fh = ps.fit_to_height ?? 1;
+      if (fw > 0 && fh === 0) {
+        excelScaleMode = "fit-width";
+        fitWidth = true;
+      } else if (fh > 0 && fw === 0) {
+        excelScaleMode = "fit-height";
+        fitWidth = false;
+      } else {
+        excelScaleMode = "fit-page";
+        fitWidth = true;
+      }
+    } else if (ps?.scale != null && ps.scale > 0) {
+      excelScaleMode = "percent";
+      excelScalePercent = Math.min(200, Math.max(30, ps.scale));
+      fitWidth = false;
+    }
+
+    printConfig.value = {
+      ...printConfig.value,
+      paperSize: ps?.paper_size || "A4",
+      orientation: ps?.orientation || "portrait",
+      margin: sheetMarginsMm ? "sheet" : "normal",
+      sheetMarginsMm,
+      excelScaleMode,
+      excelScalePercent,
+      fitWidth,
+      pageRange: "",
+      ignorePrintArea: false,
+    };
+  } else {
+    // Reset per-open pageRange & Excel-specific fields when switching docs.
+    printConfig.value = {
+      ...printConfig.value,
+      margin: printConfig.value.margin === "sheet" ? "normal" : printConfig.value.margin,
+      sheetMarginsMm: null,
+      pageRange: "",
+      ignorePrintArea: false,
+    };
+  }
+  await nextTick();
   try {
     if (tab.kind === "excel") {
-      printPreviewPayload.value = excelRefs.get(tab.id)?.getPrintPreviewData() ?? null;
+      printPreviewPayload.value = excelRefs.get(tab.id)?.getPrintPreviewData(false) ?? null;
     } else if (tab.kind === "word") {
       const w = wordRefs.get(tab.id);
       if (w) {
@@ -1182,11 +1249,31 @@ async function openPrintModal() {
   refreshPrinters(true);
 }
 
+watch(
+  () => printConfig.value.ignorePrintArea,
+  (ignore) => {
+    const tab = activeTab.value;
+    if (!printModalOpen.value || !tab || tab.kind !== "excel") return;
+    printPreviewPayload.value =
+      excelRefs.get(tab.id)?.getPrintPreviewData(Boolean(ignore)) ?? null;
+  },
+  { flush: "post" }
+);
+
 const printRangeText = computed(() => {
   const tab = activeTab.value;
   if (!tab) return "";
   if (tab.kind === "excel") {
-    const info = excelRefs.get(tab.id)?.getPrintInfo();
+    void printModalOpen.value;
+    void printPreviewPayload.value;
+    const ignore = Boolean(printConfig.value.ignorePrintArea);
+    const info = excelRefs.get(tab.id)?.getPrintInfo(ignore);
+    if (info?.usingPrintArea && info.printAreaLabel) {
+      return `打印范围：已设打印区域 ${info.printAreaLabel}（${info.rows} 行 × ${info.cols} 列）。其他工作表不会打印。`;
+    }
+    if (info?.hasPrintArea && info.printAreaLabel) {
+      return `打印范围：已临时忽略打印区域（${info.printAreaLabel}），将打印全部有内容区域（约 ${info.rows} 行 × ${info.cols} 列）。`;
+    }
     return info
       ? `打印范围：当前工作表有内容的区域（约 ${info.rows} 行 × ${info.cols} 列）。其他工作表不会打印。`
       : "打印范围：当前工作表有内容的区域。其他工作表不会打印。";
@@ -1220,12 +1307,11 @@ function applyDynamicPrintStyle() {
     wide: "22mm",
   };
   const cfg = printConfig.value;
-  const m = marginMap[cfg.margin];
-  const fitCss =
-    activeTab.value?.kind === "excel" && cfg.fitWidth
-      ? `.excel-print-table { table-layout: auto; width: 100%; font-size: 9pt; }`
-      : "";
-  styleEl.textContent = `@media print { @page { size: ${cfg.paperSize} ${cfg.orientation}; margin: ${m}; } ${fitCss} }`;
+  const m =
+    cfg.margin === "sheet" && cfg.sheetMarginsMm
+      ? `${cfg.sheetMarginsMm.top}mm ${cfg.sheetMarginsMm.right}mm ${cfg.sheetMarginsMm.bottom}mm ${cfg.sheetMarginsMm.left}mm`
+      : marginMap[cfg.margin === "sheet" ? "normal" : cfg.margin];
+  styleEl.textContent = `@media print { @page { size: ${cfg.paperSize} ${cfg.orientation}; margin: ${m}; } }`;
 }
 
 async function executePrint() {
@@ -1233,7 +1319,7 @@ async function executePrint() {
   if (!tab) return;
   if (tab.kind === "excel") {
     excelRefs.get(tab.id)?.finishPendingEdit();
-    const info = excelRefs.get(tab.id)?.getPrintInfo();
+    const info = excelRefs.get(tab.id)?.getPrintInfo(Boolean(printConfig.value.ignorePrintArea));
     if (info && info.cells > 60000) {
       const ok = window.confirm(
         `打印范围较大（约 ${info.rows} 行 × ${info.cols} 列），生成打印预览可能较慢且页数很多。确定继续吗？`
@@ -1786,9 +1872,11 @@ onBeforeUnmount(() => {
             :data="tab.excel"
             :print-config="printConfig"
             :print-armed="printArmedTabId === tab.id"
+            :resolved-print-scale="tab.id === activeTabId ? resolvedExcelPrintScale : undefined"
             @dirty="markTabDirty(tab, true)"
             @notice="toast($event, 'info')"
             @update-stats="tab.stats = $event"
+            @request-print="openPrintModal"
           />
           <WordWorkspace
             v-else-if="tab.kind === 'word' && tab.word"
@@ -1878,6 +1966,7 @@ onBeforeUnmount(() => {
       @close="printModalOpen = false"
       @refresh-printers="refreshPrinters(true)"
       @confirm-print="executePrint"
+      @excel-scale-resolved="resolvedExcelPrintScale = $event"
     />
 
     <!-- Default Apps Modal -->

@@ -7,7 +7,7 @@ use crate::commands::common::{
 };
 use crate::models::{
     CellBorderSide, CellBorders, CellEntry, CellStyle, MergeRange, SaveResult,
-    SaveSpreadsheetRequest, SheetData, SpreadsheetData,
+    SaveSpreadsheetRequest, SheetData, SheetPageSetup, SpreadsheetData,
 };
 use calamine::{open_workbook_auto, Data, Reader};
 use encoding_rs::GB18030;
@@ -18,7 +18,8 @@ use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use umya_spreadsheet::structs::{
-    Border, BorderStyleValues, HorizontalAlignmentValues, Style, VerticalAlignmentValues,
+    Border, BorderStyleValues, HorizontalAlignmentValues, OrientationValues, Style,
+    VerticalAlignmentValues,
 };
 use umya_spreadsheet::{reader, writer, Spreadsheet};
 use zip::ZipArchive;
@@ -146,6 +147,8 @@ fn blank_sheet(name: &str) -> SheetData {
         row_heights: Vec::new(),
         cells: Vec::new(),
         merges: Vec::new(),
+        print_area: None,
+        page_setup: None,
         total_rows: 0,
         truncated: false,
         total_cols: 0,
@@ -153,6 +156,133 @@ fn blank_sheet(name: &str) -> SheetData {
         cells_incomplete: false,
         merges_incomplete: false,
     }
+}
+
+fn split_top_level_commas(input: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\'' {
+            in_quotes = !in_quotes;
+            cur.push(ch);
+            continue;
+        }
+        if ch == ',' && !in_quotes {
+            let trimmed = cur.trim().to_string();
+            if !trimmed.is_empty() {
+                parts.push(trimmed);
+            }
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    let trimmed = cur.trim().to_string();
+    if !trimmed.is_empty() {
+        parts.push(trimmed);
+    }
+    parts
+}
+
+fn unquote_sheet_prefix(raw: &str) -> String {
+    let t = raw.trim();
+    if t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2 {
+        t[1..t.len() - 1].replace("''", "'")
+    } else {
+        t.to_string()
+    }
+}
+
+/// Parse `_xlnm.Print_Area` address (e.g. `'员工考核表'!$A$1:$G$19` or `$B$2`)
+/// into a clamped `MergeRange` and a flag indicating multi-part union areas.
+fn parse_print_area_address(
+    addr: &str,
+    sheet_name: &str,
+    fallback_max_row: usize,
+    fallback_max_col: usize,
+) -> Option<(MergeRange, bool)> {
+    let mut combined: Option<MergeRange> = None;
+    let mut part_count = 0usize;
+
+    for token in split_top_level_commas(addr) {
+        let range_part = if let Some((prefix, rest)) = token.rsplit_once('!') {
+            let parsed_sheet = unquote_sheet_prefix(prefix);
+            if !parsed_sheet.eq_ignore_ascii_case(sheet_name.trim()) {
+                continue;
+            }
+            rest.trim()
+        } else {
+            token.trim()
+        };
+        if range_part.is_empty() {
+            continue;
+        }
+
+        let single_or_range: Option<MergeRange> = if let Some(r) = parse_merge_range(range_part) {
+            Some(r)
+        } else if let Some((r, c)) = parse_cell_coord(range_part) {
+            Some(MergeRange {
+                start_row: r,
+                start_col: c,
+                end_row: r,
+                end_col: c,
+            })
+        } else if let Some((left, right)) = range_part.split_once(':') {
+            let l = left.trim().replace('$', "");
+            let r = right.trim().replace('$', "");
+            if l.chars().all(|c| c.is_ascii_alphabetic()) && r.chars().all(|c| c.is_ascii_alphabetic()) {
+                let c0 = letters_to_col_index(&l)?;
+                let c1 = letters_to_col_index(&r)?;
+                let end_r = fallback_max_row.clamp(1, MAX_EDIT_ROWS) - 1;
+                Some(MergeRange {
+                    start_row: 0,
+                    start_col: c0.min(c1),
+                    end_row: end_r,
+                    end_col: c0.max(c1),
+                })
+            } else if l.chars().all(|c| c.is_ascii_digit()) && r.chars().all(|c| c.is_ascii_digit()) {
+                let r0 = l.parse::<usize>().ok()?.checked_sub(1)?;
+                let r1 = r.parse::<usize>().ok()?.checked_sub(1)?;
+                let end_c = fallback_max_col.clamp(1, MAX_EDIT_COLS) - 1;
+                Some(MergeRange {
+                    start_row: r0.min(r1),
+                    start_col: 0,
+                    end_row: r0.max(r1),
+                    end_col: end_c,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let Some(mut rng) = single_or_range else {
+            continue;
+        };
+        if rng.start_row >= MAX_EDIT_ROWS || rng.start_col >= MAX_EDIT_COLS {
+            continue;
+        }
+        rng.end_row = rng.end_row.min(MAX_EDIT_ROWS - 1);
+        rng.end_col = rng.end_col.min(MAX_EDIT_COLS - 1);
+        if rng.start_row > rng.end_row || rng.start_col > rng.end_col {
+            continue;
+        }
+        part_count += 1;
+        combined = Some(match combined {
+            None => rng,
+            Some(prev) => MergeRange {
+                start_row: prev.start_row.min(rng.start_row),
+                start_col: prev.start_col.min(rng.start_col),
+                end_row: prev.end_row.max(rng.end_row),
+                end_col: prev.end_col.max(rng.end_col),
+            },
+        });
+    }
+
+    combined.map(|r| (r, part_count > 1))
 }
 
 /// Howard Hinnant civil-from-days algorithm (days since 1970-01-01).
@@ -757,6 +887,113 @@ fn read_xlsx_sheet_col_widths_fallback(
     result
 }
 
+fn read_xlsx_sheet_fit_to_page(path: &Path, sheet_name: &str, sheet_idx: usize) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let Ok(mut archive) = ZipArchive::new(file) else {
+        return false;
+    };
+    let entry_name = resolve_sheet_xml_entry(&mut archive, sheet_name, sheet_idx);
+    let Ok(entry) = archive.by_name(&entry_name) else {
+        return false;
+    };
+    let Ok(bytes) = read_limited(entry, MAX_XML_BYTES, &entry_name) else {
+        return false;
+    };
+
+    let mut xml = XmlReader::from_reader(bytes.as_slice());
+    let mut buf = Vec::new();
+    while let Ok(ev) = xml.read_event_into(&mut buf) {
+        match ev {
+            XmlEvent::Empty(ref e) | XmlEvent::Start(ref e)
+                if e.name().local_name().as_ref() == b"pageSetUpPr" =>
+            {
+                for attr in e.attributes().flatten() {
+                    if attr.key.local_name().as_ref() == b"fitToPage" {
+                        let val = String::from_utf8_lossy(&attr.value);
+                        return val == "1" || val.eq_ignore_ascii_case("true");
+                    }
+                }
+                return false;
+            }
+            XmlEvent::End(ref e) if e.name().local_name().as_ref() == b"sheetPr" => break,
+            XmlEvent::Start(ref e) if e.name().local_name().as_ref() == b"sheetData" => break,
+            XmlEvent::Eof => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    false
+}
+
+fn inch_to_mm(inches: f64) -> Option<f64> {
+    if !inches.is_finite() || inches <= 0.0 {
+        return None;
+    }
+    Some(((inches * 25.4 * 10.0).round() / 10.0).clamp(0.0, 60.0))
+}
+
+fn extract_xlsx_page_setup(
+    ws: &umya_spreadsheet::Worksheet,
+    fit_to_page: bool,
+) -> Option<SheetPageSetup> {
+    let ps = ws.get_page_setup();
+    let paper_size = match *ps.get_paper_size() {
+        9 => Some("A4".to_string()),
+        11 => Some("A5".to_string()),
+        8 => Some("A3".to_string()),
+        1 => Some("Letter".to_string()),
+        _ => None,
+    };
+    let orientation = match ps.get_orientation() {
+        OrientationValues::Landscape => Some("landscape".to_string()),
+        OrientationValues::Portrait => Some("portrait".to_string()),
+        OrientationValues::Default => None,
+    };
+    let raw_scale = *ps.get_scale();
+    let scale = if (10..=400).contains(&raw_scale) {
+        Some(raw_scale)
+    } else {
+        None
+    };
+    let (fit_to_width, fit_to_height) = if fit_to_page {
+        (Some(*ps.get_fit_to_width()), Some(*ps.get_fit_to_height()))
+    } else {
+        (None, None)
+    };
+    let pm = ws.get_page_margins();
+    let margin_left_mm = inch_to_mm(*pm.get_left());
+    let margin_right_mm = inch_to_mm(*pm.get_right());
+    let margin_top_mm = inch_to_mm(*pm.get_top());
+    let margin_bottom_mm = inch_to_mm(*pm.get_bottom());
+
+    if paper_size.is_none()
+        && orientation.is_none()
+        && scale.is_none()
+        && !fit_to_page
+        && margin_left_mm.is_none()
+        && margin_right_mm.is_none()
+        && margin_top_mm.is_none()
+        && margin_bottom_mm.is_none()
+    {
+        return None;
+    }
+
+    Some(SheetPageSetup {
+        paper_size,
+        orientation,
+        scale,
+        fit_to_page,
+        fit_to_width,
+        fit_to_height,
+        margin_left_mm,
+        margin_right_mm,
+        margin_top_mm,
+        margin_bottom_mm,
+    })
+}
+
 /// Deduplicate `Column` entries per `col_num` inside `1..=max_col` so
 /// overlapping `<col>` ranges from Excel/WPS never leave a stale duplicate
 /// width after the updated entry when serialized.
@@ -891,8 +1128,45 @@ fn open_xlsx(path: &Path, is_xlsm: bool) -> Result<SpreadsheetData, String> {
             truncated_any = true;
         }
 
-        let display_rows = max_row.max(30);
-        let display_cols = max_col.max(12);
+        let raw_print_area = ws
+            .get_defined_names()
+            .iter()
+            .find(|dn| dn.get_name().eq_ignore_ascii_case("_xlnm.Print_Area"))
+            .or_else(|| {
+                book.get_defined_names().iter().find(|dn| {
+                    dn.get_name().eq_ignore_ascii_case("_xlnm.Print_Area")
+                        && ((dn.has_local_sheet_id()
+                            && *dn.get_local_sheet_id() as usize == sheet_idx)
+                            || parse_print_area_address(&dn.get_address(), &name, 1, 1).is_some())
+                })
+            })
+            .map(|dn| dn.get_address());
+
+        let (print_area, multi_print_area) = match raw_print_area {
+            Some(addr) => match parse_print_area_address(
+                &addr,
+                &name,
+                max_row.max(30),
+                max_col.max(12),
+            ) {
+                Some((pa, multi)) => (Some(pa), multi),
+                None => (None, false),
+            },
+            None => (None, false),
+        };
+        if multi_print_area {
+            warnings.push(format!(
+                "工作表「{}」包含多段不连续打印区域，已自动合并为其外接矩形显示与预览。",
+                name
+            ));
+        }
+
+        let display_rows = max_row
+            .max(print_area.as_ref().map(|p| p.end_row + 1).unwrap_or(0))
+            .max(30);
+        let display_cols = max_col
+            .max(print_area.as_ref().map(|p| p.end_col + 1).unwrap_or(0))
+            .max(12);
 
         let mut col_widths = Vec::with_capacity(display_cols);
         for c in 1..=display_cols {
@@ -1188,6 +1462,9 @@ fn open_xlsx(path: &Path, is_xlsm: bool) -> Result<SpreadsheetData, String> {
             }
         }
 
+        let fit_to_page = read_xlsx_sheet_fit_to_page(path, &name, sheet_idx);
+        let page_setup = extract_xlsx_page_setup(ws, fit_to_page);
+
         sheets.push(SheetData {
             name,
             rows: display_rows,
@@ -1196,6 +1473,8 @@ fn open_xlsx(path: &Path, is_xlsm: bool) -> Result<SpreadsheetData, String> {
             row_heights,
             cells,
             merges,
+            print_area,
+            page_setup,
             total_rows,
             truncated: sheet_truncated,
             total_cols,
@@ -1343,6 +1622,8 @@ fn open_xls(path: &Path) -> Result<SpreadsheetData, String> {
             row_heights: Vec::new(),
             cells,
             merges: Vec::new(),
+            print_area: None,
+            page_setup: None,
             total_rows,
             truncated: truncated || cells_incomplete,
             total_cols,
@@ -1592,6 +1873,8 @@ fn open_csv(path: &Path) -> Result<SpreadsheetData, String> {
             row_heights: Vec::new(),
             cells: parsed.cells,
             merges: Vec::new(),
+            print_area: None,
+            page_setup: None,
             total_rows: parsed.total_rows,
             truncated: parsed.truncated,
             total_cols: parsed.total_cols,
@@ -1755,6 +2038,15 @@ fn validate_save_request(req: &SaveSpreadsheetRequest) -> Result<(), String> {
                 || m.end_col >= MAX_EDIT_COLS
             {
                 return Err(format!("工作表「{}」存在不合法的合并区域", sheet.name));
+            }
+        }
+        if let Some(ref pa) = sheet.print_area {
+            if pa.start_row > pa.end_row
+                || pa.start_col > pa.end_col
+                || pa.end_row >= MAX_EDIT_ROWS
+                || pa.end_col >= MAX_EDIT_COLS
+            {
+                return Err(format!("工作表「{}」存在不合法的打印区域", sheet.name));
             }
         }
         // Merge overlap check (sorted sweep on rows, pairwise within band).
@@ -2243,6 +2535,39 @@ fn save_as_xlsx(req: &SaveSpreadsheetRequest, target: &Path) -> Result<Vec<Strin
                 ws.add_merge_cells(range_str);
             }
         }
+
+        // Persist or clear _xlnm.Print_Area for this sheet.
+        let sheet_local_id = book
+            .get_sheet_collection()
+            .iter()
+            .position(|s| s.get_name() == sheet_data.name.trim())
+            .unwrap_or(idx) as u32;
+        book.get_defined_names_mut().retain(|dn| {
+            !(dn.get_name().eq_ignore_ascii_case("_xlnm.Print_Area")
+                && ((dn.has_local_sheet_id() && *dn.get_local_sheet_id() == sheet_local_id)
+                    || parse_print_area_address(&dn.get_address(), sheet_data.name.trim(), 1, 1)
+                        .is_some()))
+        });
+        if let Some(ws_mut) = book.get_sheet_by_name_mut(sheet_data.name.trim()) {
+            ws_mut
+                .get_defined_names_mut()
+                .retain(|dn| !dn.get_name().eq_ignore_ascii_case("_xlnm.Print_Area"));
+            if let Some(ref pa) = sheet_data.print_area {
+                let escaped = sheet_data.name.trim().replace('\'', "''");
+                let addr = format!(
+                    "'{}'!${}${}:${}${}",
+                    escaped,
+                    col_index_to_letters(pa.start_col),
+                    pa.start_row + 1,
+                    col_index_to_letters(pa.end_col),
+                    pa.end_row + 1
+                );
+                let _ = ws_mut.add_defined_name("_xlnm.Print_Area", &addr);
+                if let Some(dn) = ws_mut.get_defined_names_mut().last_mut() {
+                    dn.set_local_sheet_id(sheet_local_id);
+                }
+            }
+        }
     }
 
     let (mut tmp_guard, tmp_file) = TempFileGuard::create_next_to(target, "xlsx")?;
@@ -2491,6 +2816,8 @@ mod tests {
             row_heights: Vec::new(),
             cells,
             merges: Vec::new(),
+            print_area: None,
+            page_setup: None,
             total_rows: 3,
             truncated: false,
             total_cols: 0,
@@ -2807,6 +3134,8 @@ mod tests {
                 num_fmt: None,
             }],
             merges: Vec::new(),
+            print_area: None,
+            page_setup: None,
             total_rows: 1,
             truncated: false,
             total_cols: 1,
@@ -3178,6 +3507,148 @@ mod tests {
         let c3 = get(2, 2).expect("C3");
         assert!(c3.style.as_ref().is_some_and(|s| s.wrap_text));
         assert!(!sh.row_heights.is_empty());
+        let pa = sh.print_area.as_ref().expect("sample sheet should have A1:G19 Print_Area");
+        assert_eq!((pa.start_row, pa.start_col, pa.end_row, pa.end_col), (0, 0, 18, 6));
+        let ps = sh.page_setup.as_ref().expect("sample sheet should have page_setup");
+        assert_eq!(ps.paper_size.as_deref(), Some("A4"));
+        assert_eq!(ps.orientation.as_deref(), Some("landscape"));
+        assert_eq!(ps.scale, Some(70));
+        assert!(!ps.fit_to_page);
+        assert!((ps.margin_left_mm.unwrap_or(0.0) - 17.8).abs() <= 0.2);
+        assert!((ps.margin_top_mm.unwrap_or(0.0) - 19.1).abs() <= 0.2);
+    }
+
+    #[test]
+    fn xlsx_reads_page_setup_orientation_scale_fit_and_margins() {
+        let tmp_dir = unique_test_dir("page_setup");
+        let path = tmp_dir.join("ps.xlsx");
+        let mut book = umya_spreadsheet::new_file();
+        {
+            let ws1 = book.get_sheet_mut(&0).expect("sheet1");
+            ws1.set_name("百分比缩放");
+            ws1.get_cell_mut((1, 1)).set_value("标题");
+            ws1.get_page_setup_mut()
+                .set_paper_size(9)
+                .set_orientation(OrientationValues::Landscape)
+                .set_scale(70);
+            ws1.get_page_margins_mut()
+                .set_left(0.7)
+                .set_right(0.7)
+                .set_top(0.75)
+                .set_bottom(0.75);
+        }
+        {
+            let ws2 = book.new_sheet("缩为一页").expect("sheet2");
+            ws2.get_cell_mut((1, 1)).set_value("正文");
+            ws2.get_page_setup_mut()
+                .set_paper_size(1)
+                .set_orientation(OrientationValues::Portrait)
+                .set_fit_to_width(1)
+                .set_fit_to_height(1);
+        }
+        writer::xlsx::write(&book, &path).expect("write initial ps.xlsx");
+
+        // Inject <sheetPr><pageSetUpPr fitToPage="1"/></sheetPr> onto sheet2 XML.
+        let orig_bytes = fs::read(&path).expect("read written ps.xlsx");
+        let mut zin = ZipArchive::new(std::io::Cursor::new(orig_bytes)).expect("open zip");
+        let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+        for i in 0..zin.len() {
+            let mut f = zin.by_index(i).expect("entry");
+            let name = f.name().to_string();
+            let mut buf = Vec::new();
+            f.read_to_end(&mut buf).expect("read entry");
+            if name == "xl/worksheets/sheet2.xml" {
+                let s = String::from_utf8(buf).expect("utf8 sheet2");
+                let patched = if s.contains("<sheetPr") {
+                    s.replacen("<sheetPr>", "<sheetPr><pageSetUpPr fitToPage=\"1\"/>", 1)
+                } else {
+                    s.replacen(
+                        "<dimension",
+                        "<sheetPr><pageSetUpPr fitToPage=\"1\"/></sheetPr><dimension",
+                        1,
+                    )
+                };
+                buf = patched.into_bytes();
+            }
+            entries.push((name, buf));
+        }
+        drop(zin);
+        {
+            let out_file = File::create(&path).expect("recreate ps.xlsx");
+            let mut zout = zip::ZipWriter::new(out_file);
+            let opts = zip::write::SimpleFileOptions::default();
+            for (name, data) in entries {
+                zout.start_file(name, opts).expect("start zip file");
+                zout.write_all(&data).expect("write zip entry");
+            }
+            zout.finish().expect("finish zip");
+        }
+
+        let loaded =
+            open_spreadsheet_inner(path.to_string_lossy().into_owned()).expect("open ps.xlsx");
+        let ps1 = loaded.sheets[0].page_setup.as_ref().expect("sheet1 page_setup");
+        assert_eq!(ps1.paper_size.as_deref(), Some("A4"));
+        assert_eq!(ps1.orientation.as_deref(), Some("landscape"));
+        assert_eq!(ps1.scale, Some(70));
+        assert!(!ps1.fit_to_page);
+        assert!((ps1.margin_left_mm.unwrap_or(0.0) - 17.8).abs() <= 0.2);
+        assert!((ps1.margin_top_mm.unwrap_or(0.0) - 19.1).abs() <= 0.2);
+
+        let ps2 = loaded.sheets[1].page_setup.as_ref().expect("sheet2 page_setup");
+        assert_eq!(ps2.paper_size.as_deref(), Some("Letter"));
+        assert_eq!(ps2.orientation.as_deref(), Some("portrait"));
+        assert!(ps2.fit_to_page);
+        assert_eq!(ps2.fit_to_width, Some(1));
+        assert_eq!(ps2.fit_to_height, Some(1));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn xlsx_print_area_roundtrip_and_clear() {
+        let tmp_dir = unique_test_dir("print_area");
+        let path = tmp_dir.join("pa.xlsx");
+        let mut sheet = sheet_with(vec![
+            CellEntry {
+                row: 1,
+                col: 1,
+                value: "区域起点".to_string(),
+                formula: None,
+                style: None,
+                num_fmt: None,
+            },
+            CellEntry {
+                row: 20,
+                col: 0,
+                value: "区域外备注".to_string(),
+                formula: None,
+                style: None,
+                num_fmt: None,
+            },
+        ]);
+        sheet.print_area = Some(MergeRange {
+            start_row: 1,
+            start_col: 1,
+            end_row: 18,
+            end_col: 6,
+        });
+
+        save_spreadsheet_inner(save_req(&path, vec![sheet])).expect("save print_area");
+        let mut loaded =
+            open_spreadsheet_inner(path.to_string_lossy().into_owned()).expect("open print_area");
+        let pa = loaded.sheets[0].print_area.as_ref().expect("loaded print_area");
+        assert_eq!((pa.start_row, pa.start_col, pa.end_row, pa.end_col), (1, 1, 18, 6));
+
+        loaded.sheets[0].print_area = None;
+        let mut req = save_req(&path, loaded.sheets);
+        req.preserve_original = true;
+        req.source_path = Some(path.to_string_lossy().into_owned());
+        save_spreadsheet_inner(req).expect("clear print_area save");
+
+        let reopened =
+            open_spreadsheet_inner(path.to_string_lossy().into_owned()).expect("reopen cleared pa");
+        assert!(reopened.sheets[0].print_area.is_none());
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]

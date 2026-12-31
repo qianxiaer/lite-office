@@ -86,6 +86,11 @@ fn prog_id_for_ext(ext: &str) -> String {
     format!("LiteOffice.{}", ext.trim_start_matches('.').to_ascii_lowercase())
 }
 
+#[cfg(test)]
+fn auto_file_prog_id_for_ext(ext: &str) -> String {
+    format!("{}_auto_file", ext.trim().trim_start_matches('.').to_ascii_lowercase())
+}
+
 fn current_exe_string() -> String {
     std::env::current_exe()
         .map(|p| p.to_string_lossy().into_owned())
@@ -357,6 +362,82 @@ try {
   Rollback
   throw
 }
+# Non-fatal cleanup of stale LiteOffice leftovers (dead _auto_file, old
+# Applications\lite-office.exe, duplicate OpenWithList, dead MuiCache).
+try {
+  $exeNorm = $exe.Replace('/', '\').TrimEnd('\').ToLower()
+  function Get-CmdExe($cmdVal) {
+    if (-not $cmdVal) { return '' }
+    $t = ([string]$cmdVal).Trim()
+    if ($t.StartsWith('"')) {
+      $end = $t.IndexOf('"', 1)
+      if ($end -gt 0) { $t = $t.Substring(1, $end - 1) }
+    } elseif ($t.ToLower().Contains('.exe')) {
+      $t = $t.Substring(0, $t.ToLower().IndexOf('.exe') + 4)
+    } else {
+      $t = ($t -split '\s+')[0]
+    }
+    return $t.Trim('"')
+  }
+  foreach ($item in $list) {
+    $ext = $item.ext
+    $autoId = $ext.TrimStart('.').ToLower() + '_auto_file'
+    $autoPath = "HKCU:\Software\Classes\$autoId"
+    if (Test-Path "$autoPath\shell\open\command") {
+      $aCmd = (Get-ItemProperty "$autoPath\shell\open\command" -ErrorAction SilentlyContinue).'(default)'
+      $aExe = Get-CmdExe $aCmd
+      $aNorm = $aExe.Replace('/', '\').TrimEnd('\').ToLower()
+      if ($aExe -match 'lite-office|LiteOffice' -and (-not (Test-Path $aExe) -or $aNorm -eq $exeNorm)) {
+        Remove-Item -Path $autoPath -Recurse -Force -ErrorAction SilentlyContinue
+      }
+    }
+    $owpPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\$ext\OpenWithProgids"
+    if ((Test-Path $owpPath) -and -not (Test-Path $autoPath)) {
+      Remove-ItemProperty -Path $owpPath -Name $autoId -ErrorAction SilentlyContinue
+    }
+    $owlPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\$ext\OpenWithList"
+    if (Test-Path $owlPath) {
+      $owlProps = Get-ItemProperty -Path $owlPath -ErrorAction SilentlyContinue
+      if ($null -ne $owlProps) {
+        $removed = @()
+        foreach ($p in $owlProps.PSObject.Properties) {
+          if ($p.Name -notin 'PSPath','PSParentPath','PSChildName','PSDrive','PSProvider','MRUList' -and "$($p.Value)".Trim() -ieq 'lite-office.exe') {
+            Remove-ItemProperty -Path $owlPath -Name $p.Name -ErrorAction SilentlyContinue
+            $removed += $p.Name
+          }
+        }
+        if ($removed.Count -gt 0 -and $owlProps.MRUList) {
+          $mru = [string]$owlProps.MRUList
+          foreach ($ch in $removed) { $mru = $mru.Replace($ch, '') }
+          Set-ItemProperty -Path $owlPath -Name 'MRUList' -Value $mru -ErrorAction SilentlyContinue
+        }
+      }
+    }
+  }
+  $appKey = 'HKCU:\Software\Classes\Applications\lite-office.exe'
+  if (Test-Path $appKey) {
+    $appCmd = (Get-ItemProperty "$appKey\shell\open\command" -ErrorAction SilentlyContinue).'(default)'
+    $appExe = Get-CmdExe $appCmd
+    $appNorm = $appExe.Replace('/', '\').TrimEnd('\').ToLower()
+    if (-not $appCmd -or ($appExe -match 'lite-office|LiteOffice' -and (-not (Test-Path $appExe) -or $appNorm -eq $exeNorm))) {
+      Remove-Item -Path $appKey -Recurse -Force -ErrorAction SilentlyContinue
+    }
+  }
+  $muiPath = 'HKCU:\Software\Classes\Local Settings\Software\Microsoft\Windows\Shell\MuiCache'
+  if (Test-Path $muiPath) {
+    $muiProps = Get-ItemProperty -Path $muiPath -ErrorAction SilentlyContinue
+    if ($null -ne $muiProps) {
+      foreach ($p in $muiProps.PSObject.Properties) {
+        if ($p.Name -match '(lite-office|LiteOffice_).*?\.(FriendlyAppName|ApplicationCompany)$') {
+          $mExe = $p.Name -replace '\.(FriendlyAppName|ApplicationCompany)$', ''
+          if ($mExe -and -not (Test-Path $mExe)) {
+            Remove-ItemProperty -Path $muiPath -Name $p.Name -ErrorAction SilentlyContinue
+          }
+        }
+      }
+    }
+  }
+} catch {}
 $sig = '[DllImport("shell32.dll")] public static extern void SHChangeNotify(int wEventId, int uFlags, IntPtr dwItem1, IntPtr dwItem2);'
 try {
   $sh = Add-Type -MemberDefinition $sig -Name 'ShellNotifyLiteOffice' -Namespace 'Win32' -PassThru -ErrorAction Stop
@@ -488,6 +569,24 @@ try {
     if ($faVal -eq $progId) {
       Remove-ItemProperty -Path $faPath -Name $ext -ErrorAction SilentlyContinue
     }
+    $owlPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\$ext\OpenWithList"
+    if (Test-Path $owlPath) {
+      $owlProps = Get-ItemProperty -Path $owlPath -ErrorAction SilentlyContinue
+      if ($null -ne $owlProps) {
+        $removed = @()
+        foreach ($p in $owlProps.PSObject.Properties) {
+          if ($p.Name -notin 'PSPath','PSParentPath','PSChildName','PSDrive','PSProvider','MRUList' -and "$($p.Value)".Trim() -ieq 'lite-office.exe') {
+            Remove-ItemProperty -Path $owlPath -Name $p.Name -ErrorAction SilentlyContinue
+            $removed += $p.Name
+          }
+        }
+        if ($removed.Count -gt 0 -and $owlProps.MRUList) {
+          $mru = [string]$owlProps.MRUList
+          foreach ($ch in $removed) { $mru = $mru.Replace($ch, '') }
+          Set-ItemProperty -Path $owlPath -Name 'MRUList' -Value $mru -ErrorAction SilentlyContinue
+        }
+      }
+    }
   }
   # Remove the app registration only when no associations remain.
   $remaining = 0
@@ -524,6 +623,13 @@ try {
         if ($capChildren.Count -eq 0 -and $capValues.Count -eq 0) {
           Remove-Item -Path $capPath -Force -ErrorAction SilentlyContinue
         }
+      }
+    }
+    $appKey = 'HKCU:\Software\Classes\Applications\lite-office.exe'
+    if (Test-Path $appKey) {
+      $appCmd = Get-RegString "$appKey\shell\open\command" '(default)'
+      if (-not $appCmd -or (Normalize-Exe $appCmd) -eq $exeNorm) {
+        Remove-Item -Path $appKey -Recurse -Force -ErrorAction SilentlyContinue
       }
     }
   }
@@ -680,5 +786,17 @@ mod tests {
         assert_ne!(ICON_EXCEL_BYTES, ICON_CSV_BYTES);
         assert_ne!(ICON_WORD_BYTES, ICON_PPT_BYTES);
         assert_ne!(ICON_PPT_BYTES, ICON_MD_BYTES);
+    }
+
+    #[test]
+    fn auto_file_prog_id_derivation_covers_supported_extensions() {
+        assert_eq!(auto_file_prog_id_for_ext(".csv"), "csv_auto_file");
+        assert_eq!(auto_file_prog_id_for_ext(".XLSX"), "xlsx_auto_file");
+        assert_eq!(auto_file_prog_id_for_ext("pptx"), "pptx_auto_file");
+        for &(ext, _) in SUPPORTED_EXTENSIONS {
+            let pid = auto_file_prog_id_for_ext(ext);
+            assert!(pid.ends_with("_auto_file"), "unexpected prog id {}", pid);
+            assert!(!pid.contains('.'));
+        }
     }
 }

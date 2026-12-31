@@ -85,6 +85,30 @@ pub struct MergeRange {
     pub end_col: usize,   // 0-based inclusive
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SheetPageSetup {
+    #[serde(default)]
+    pub paper_size: Option<String>,
+    #[serde(default)]
+    pub orientation: Option<String>,
+    #[serde(default)]
+    pub scale: Option<u32>,
+    #[serde(default)]
+    pub fit_to_page: bool,
+    #[serde(default)]
+    pub fit_to_width: Option<u32>,
+    #[serde(default)]
+    pub fit_to_height: Option<u32>,
+    #[serde(default)]
+    pub margin_left_mm: Option<f64>,
+    #[serde(default)]
+    pub margin_right_mm: Option<f64>,
+    #[serde(default)]
+    pub margin_top_mm: Option<f64>,
+    #[serde(default)]
+    pub margin_bottom_mm: Option<f64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SheetData {
     pub name: String,
@@ -98,6 +122,10 @@ pub struct SheetData {
     pub cells: Vec<CellEntry>,
     #[serde(default)]
     pub merges: Vec<MergeRange>,
+    #[serde(default)]
+    pub print_area: Option<MergeRange>,
+    #[serde(default)]
+    pub page_setup: Option<SheetPageSetup>,
     #[serde(default)]
     pub total_rows: usize,
     #[serde(default)]

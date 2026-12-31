@@ -171,14 +171,16 @@
   /* Excel print table */
   .excel-print-table {
     border-collapse: collapse;
-    width: 100%;
+    table-layout: fixed;
     font-size: 10pt;
     color: #000000;
   }
 
   .excel-print-table th,
   .excel-print-table td {
-    padding: 4px 6px;
+    padding: var(--print-pad-y, 2.5px) var(--print-pad-x, 4.5px);
+    line-height: 1.25;
+    box-sizing: border-box;
     word-break: break-word;
     vertical-align: middle;
   }

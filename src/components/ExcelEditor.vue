@@ -9,6 +9,7 @@ import {
   WrapText,
   Grid2x2,
   Grid3x3,
+  Printer,
   ChevronDown,
   Plus,
   Trash2,
@@ -26,9 +27,15 @@ import type {
   MergeRange,
   PrintConfig,
   SheetData,
+  SheetPageSetup,
   SpreadsheetData,
 } from "../api/office";
-import type { ExcelPrintCell, ExcelPrintPreviewPayload } from "../utils/printLayout";
+import {
+  computeExcelPrintScale,
+  getPaperMetrics,
+  type ExcelPrintCell,
+  type ExcelPrintPreviewPayload,
+} from "../utils/printLayout";
 import ContextMenu, { type ContextMenuItem } from "./ContextMenu.vue";
 
 const props = withDefaults(
@@ -37,6 +44,7 @@ const props = withDefaults(
     printConfig: PrintConfig;
     /** Print table is only mounted right before printing. */
     printArmed?: boolean;
+    resolvedPrintScale?: number;
   }>(),
   { printArmed: false }
 );
@@ -45,6 +53,7 @@ const emit = defineEmits<{
   (e: "dirty"): void;
   (e: "update-stats", stats: string): void;
   (e: "notice", text: string): void;
+  (e: "request-print"): void;
 }>();
 
 const activeSheetIdx = ref(0);
@@ -54,9 +63,15 @@ const selEndRow = ref(0);
 const selEndCol = ref(0);
 const isSelecting = ref(false);
 const showGridlines = ref(true);
+const showPrintArea = ref(Boolean(props.data.sheets[0]?.print_area));
 const borderMenuOpen = ref(false);
 const borderMenuWrapEl = ref<HTMLElement | null>(null);
 const borderPopoverEl = ref<HTMLElement | null>(null);
+const printAreaMenuOpen = ref(false);
+const printAreaMenuWrapEl = ref<HTMLElement | null>(null);
+const printAreaPopoverEl = ref<HTMLElement | null>(null);
+const printAreaPopoverPos = ref({ top: 0, left: 0 });
+const gridTableEl = ref<HTMLTableElement | null>(null);
 const borderLineStyle = ref<BorderLineStyle>("thin");
 const borderColor = ref("#000000");
 const editingCell = ref<{ row: number; col: number } | null>(null);
@@ -152,6 +167,49 @@ const mergeInfoMap = computed(() => {
   }
   return { rootMap, hiddenRootRow };
 });
+
+const mergeCoverMap = computed(() => {
+  const map = new Map<string, MergeRange>();
+  for (const m of activeSheet.value.merges) {
+    for (let r = m.start_row; r <= m.end_row; r++) {
+      for (let c = m.start_col; c <= m.end_col; c++) {
+        map.set(`${r}:${c}`, m);
+      }
+    }
+  }
+  return map;
+});
+
+function getSliceCellMerge(
+  r: number,
+  c: number,
+  slice: MergeRange
+): { hidden: boolean; rowSpan?: number; colSpan?: number; srcRow: number; srcCol: number } {
+  const m = mergeCoverMap.value.get(`${r}:${c}`);
+  if (!m) {
+    return { hidden: false, srcRow: r, srcCol: c };
+  }
+  const cr0 = Math.max(m.start_row, slice.start_row);
+  const cc0 = Math.max(m.start_col, slice.start_col);
+  const cr1 = Math.min(m.end_row, slice.end_row);
+  const cc1 = Math.min(m.end_col, slice.end_col);
+  if (r === cr0 && c === cc0) {
+    const rowSpan = cr1 - cr0 + 1;
+    const colSpan = cc1 - cc0 + 1;
+    return {
+      hidden: false,
+      rowSpan: rowSpan > 1 ? rowSpan : undefined,
+      colSpan: colSpan > 1 ? colSpan : undefined,
+      srcRow: m.start_row,
+      srcCol: m.start_col,
+    };
+  }
+  return { hidden: true, srcRow: m.start_row, srcCol: m.start_col };
+}
+
+function getPrintSliceCell(r: number, c: number) {
+  return getSliceCellMerge(r, c, effectivePrintRange.value);
+}
 
 function isHiddenByMerge(r: number, c: number, forPrint = false): boolean {
   const rootRow = mergeInfoMap.value.hiddenRootRow.get(`${r}:${c}`);
@@ -574,6 +632,10 @@ function switchSheet(idx: number) {
   selEndRow.value = selectedRow.value;
   selEndCol.value = selectedCol.value;
   borderMenuOpen.value = false;
+  printAreaMenuOpen.value = false;
+  if (activeSheet.value.print_area) {
+    showPrintArea.value = true;
+  }
 }
 const visibleRowIndices = computed(() => {
   const start = currentPage.value * pageSize;
@@ -589,7 +651,23 @@ const visibleColIndices = computed(() => {
   return arr;
 });
 
-const printBounds = computed(() => {
+function formatRangeRef(rng: MergeRange): string {
+  const a = `${colLabel(rng.start_col)}${rng.start_row + 1}`;
+  if (rng.start_row === rng.end_row && rng.start_col === rng.end_col) return a;
+  return `${a}:${colLabel(rng.end_col)}${rng.end_row + 1}`;
+}
+
+function clampMergeRange(rng: MergeRange, sheet: SheetData): MergeRange {
+  const maxR = Math.max(0, sheet.rows - 1);
+  const maxC = Math.max(0, sheet.cols - 1);
+  const r0 = Math.max(0, Math.min(maxR, rng.start_row));
+  const c0 = Math.max(0, Math.min(maxC, rng.start_col));
+  const r1 = Math.max(r0, Math.min(maxR, rng.end_row));
+  const c1 = Math.max(c0, Math.min(maxC, rng.end_col));
+  return { start_row: r0, start_col: c0, end_row: r1, end_col: c1 };
+}
+
+const contentBounds = computed<MergeRange>(() => {
   let maxR = 0;
   let maxC = 0;
   for (const c of activeSheet.value.cells) {
@@ -604,8 +682,103 @@ const printBounds = computed(() => {
     if (m.end_row > maxR) maxR = m.end_row;
     if (m.end_col > maxC) maxC = m.end_col;
   }
-  return { rows: maxR + 1, cols: maxC + 1 };
+  return clampMergeRange(
+    { start_row: 0, start_col: 0, end_row: maxR, end_col: maxC },
+    activeSheet.value
+  );
 });
+
+const explicitPrintArea = computed<MergeRange | null>(() => {
+  const pa = activeSheet.value.print_area;
+  if (!pa) return null;
+  return clampMergeRange(pa, activeSheet.value);
+});
+
+const effectivePrintRange = computed<MergeRange>(() => getEffectiveRange());
+
+function getEffectiveRange(ignoreOverride?: boolean): MergeRange {
+  const ignore = ignoreOverride ?? Boolean(props.printConfig.ignorePrintArea);
+  if (explicitPrintArea.value && !ignore) {
+    return explicitPrintArea.value;
+  }
+  return contentBounds.value;
+}
+
+const printSliceRowIndices = computed(() => {
+  const r = effectivePrintRange.value;
+  const arr: number[] = [];
+  for (let i = r.start_row; i <= r.end_row; i++) arr.push(i);
+  return arr;
+});
+
+const printSliceColIndices = computed(() => {
+  const r = effectivePrintRange.value;
+  const arr: number[] = [];
+  for (let c = r.start_col; c <= r.end_col; c++) arr.push(c);
+  return arr;
+});
+
+function isOutsideExplicitPrintArea(r: number, c: number): boolean {
+  if (!showPrintArea.value || !explicitPrintArea.value) return false;
+  const pa = explicitPrintArea.value;
+  const span = getMergeSpan(r, c);
+  const er = r + (span ? span.rowSpan - 1 : 0);
+  const ec = c + (span ? span.colSpan - 1 : 0);
+  return er < pa.start_row || r > pa.end_row || ec < pa.start_col || c > pa.end_col;
+}
+
+function setSelectionAsPrintArea() {
+  const sheet = activeSheet.value;
+  const rect = selectionRect.value;
+  const nextPa: MergeRange = {
+    start_row: rect.r0,
+    start_col: rect.c0,
+    end_row: rect.r1,
+    end_col: rect.c1,
+  };
+  const cur = sheet.print_area;
+  if (
+    cur &&
+    cur.start_row === nextPa.start_row &&
+    cur.start_col === nextPa.start_col &&
+    cur.end_row === nextPa.end_row &&
+    cur.end_col === nextPa.end_col
+  ) {
+    showPrintArea.value = true;
+    printAreaMenuOpen.value = false;
+    return;
+  }
+  const prev = cloneSheet(sheet);
+  sheet.print_area = nextPa;
+  pushSheetUndo(activeSheetIdx.value, prev, cloneSheet(sheet));
+  showPrintArea.value = true;
+  printAreaMenuOpen.value = false;
+  emit("dirty");
+  emit("notice", `已将 ${formatRangeRef(nextPa)} 设为打印区域`);
+}
+
+function clearPrintArea() {
+  const sheet = activeSheet.value;
+  printAreaMenuOpen.value = false;
+  if (!sheet.print_area) return;
+  const prev = cloneSheet(sheet);
+  sheet.print_area = null;
+  pushSheetUndo(activeSheetIdx.value, prev, cloneSheet(sheet));
+  emit("dirty");
+  emit("notice", "已清除打印区域");
+}
+
+function togglePrintAreaMenu() {
+  borderMenuOpen.value = false;
+  if (!printAreaMenuOpen.value && printAreaMenuWrapEl.value) {
+    const rect = printAreaMenuWrapEl.value.getBoundingClientRect();
+    printAreaPopoverPos.value = {
+      top: Math.round(rect.bottom + 4),
+      left: Math.round(Math.max(8, Math.min(window.innerWidth - 230, rect.left))),
+    };
+  }
+  printAreaMenuOpen.value = !printAreaMenuOpen.value;
+}
 
 watch(
   [activeSheetIdx, () => activeSheet.value.cells.length, () => activeSheet.value.rows, () => activeSheet.value.cols],
@@ -1005,6 +1178,7 @@ const BORDER_QUICK_COLORS = ["#000000", "#475569", "#1D4ED8", "#15803D", "#DC262
 
 const borderPopoverPos = ref({ top: 0, left: 0 });
 function toggleBorderMenu() {
+  printAreaMenuOpen.value = false;
   if (!borderMenuOpen.value && borderMenuWrapEl.value) {
     const rect = borderMenuWrapEl.value.getBoundingClientRect();
     borderPopoverPos.value = {
@@ -1265,6 +1439,20 @@ function structuralChange(
       return { start_row: rows[0], end_row: rows[1], start_col: cols[0], end_col: cols[1] };
     })
     .filter((m): m is MergeRange => m !== null);
+  if (sheet.print_area) {
+    const rows =
+      axis === "row"
+        ? adjustInterval(sheet.print_area.start_row, sheet.print_area.end_row, at, delta)
+        : ([sheet.print_area.start_row, sheet.print_area.end_row] as [number, number]);
+    const cols =
+      axis === "col"
+        ? adjustInterval(sheet.print_area.start_col, sheet.print_area.end_col, at, delta)
+        : ([sheet.print_area.start_col, sheet.print_area.end_col] as [number, number]);
+    sheet.print_area =
+      rows && cols
+        ? { start_row: rows[0], start_col: cols[0], end_row: rows[1], end_col: cols[1] }
+        : null;
+  }
   pushSheetUndo(activeSheetIdx.value, prev, cloneSheet(sheet));
   emit("dirty");
 }
@@ -1353,6 +1541,12 @@ function deleteSelectedRows(r0 = selectionRect.value.r0, r1 = selectionRect.valu
         return { start_row: rows[0], end_row: rows[1], start_col: m.start_col, end_col: m.end_col };
       })
       .filter((m): m is MergeRange => m !== null);
+    if (sheet.print_area) {
+      const rows = adjustInterval(sheet.print_area.start_row, sheet.print_area.end_row, at, -1);
+      sheet.print_area = rows
+        ? { ...sheet.print_area, start_row: rows[0], end_row: rows[1] }
+        : null;
+    }
   }
   const map = sheetCellMap(sheet);
   for (const cell of sheet.cells) {
@@ -1431,6 +1625,12 @@ function deleteSelectedCols(c0 = selectionRect.value.c0, c1 = selectionRect.valu
         return { start_row: m.start_row, end_row: m.end_row, start_col: cols[0], end_col: cols[1] };
       })
       .filter((m): m is MergeRange => m !== null);
+    if (sheet.print_area) {
+      const cols = adjustInterval(sheet.print_area.start_col, sheet.print_area.end_col, at, -1);
+      sheet.print_area = cols
+        ? { ...sheet.print_area, start_col: cols[0], end_col: cols[1] }
+        : null;
+    }
   }
   const map = sheetCellMap(sheet);
   for (const cell of sheet.cells) {
@@ -1465,6 +1665,8 @@ function addSheet() {
     row_heights: [],
     cells: [],
     merges: [],
+    print_area: null,
+    page_setup: null,
     total_rows: 0,
     truncated: false,
     total_cols: 0,
@@ -1662,8 +1864,9 @@ function onGridKeydown(e: KeyboardEvent) {
     }
     return;
   }
-  if (e.key === "Escape" && borderMenuOpen.value) {
+  if (e.key === "Escape" && (borderMenuOpen.value || printAreaMenuOpen.value)) {
     borderMenuOpen.value = false;
+    printAreaMenuOpen.value = false;
     return;
   }
   if (editingCell.value) return;
@@ -1679,7 +1882,7 @@ function onGridKeydown(e: KeyboardEvent) {
     selectCell(0, 0);
   } else if ((e.ctrlKey || e.metaKey) && e.key === "End") {
     e.preventDefault();
-    selectCell(printBounds.value.rows - 1, printBounds.value.cols - 1);
+    selectCell(contentBounds.value.end_row, contentBounds.value.end_col);
   } else if (e.key === "ArrowDown" || (e.key === "Enter" && !e.shiftKey)) {
     e.preventDefault();
     selectCell(selectedRow.value + stepDown, selectedCol.value);
@@ -2366,6 +2569,7 @@ const ctxMenu = ref<{ open: boolean; x: number; y: number; items: ContextMenuIte
 
 function openCtxMenu(x: number, y: number, items: ContextMenuItem[]) {
   borderMenuOpen.value = false;
+  printAreaMenuOpen.value = false;
   ctxMenu.value = { open: true, x, y, items };
 }
 
@@ -2420,6 +2624,33 @@ function onCellContextMenu(r: number, c: number, e: MouseEvent) {
       label: "取消合并单元格",
       disabled: !selectionHasMerge.value,
       action: unmergeSelection,
+    },
+    { kind: "divider" },
+    {
+      id: "print-area-sub",
+      label: "打印区域",
+      children: [
+        {
+          id: "pa-set",
+          label: `将选区设为打印区域 (${currentCellRef.value})`,
+          action: setSelectionAsPrintArea,
+        },
+        {
+          id: "pa-clear",
+          label: "清除打印区域",
+          disabled: !explicitPrintArea.value,
+          action: clearPrintArea,
+        },
+        { kind: "divider" },
+        {
+          id: "pa-toggle-show",
+          label: "显示打印区域边界",
+          checked: showPrintArea.value,
+          action: () => {
+            showPrintArea.value = !showPrintArea.value;
+          },
+        },
+      ],
     },
     { kind: "divider" },
     { id: "ins-row-above", label: "向上插入行", action: insertRowAbove },
@@ -2661,26 +2892,197 @@ function autoFitColumn(col: number) {
   }
 }
 
-function onGlobalPointerDown(e: PointerEvent) {
-  if (!borderMenuOpen.value) return;
-  const target = e.target as Node | null;
-  if (
-    target &&
-    (borderMenuWrapEl.value?.contains(target) || borderPopoverEl.value?.contains(target))
-  ) {
+const overlayRange = computed<MergeRange>(() => explicitPrintArea.value ?? contentBounds.value);
+
+interface PrintOverlayBox {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  clippedTop: boolean;
+  clippedBottom: boolean;
+  isExplicit: boolean;
+  label: string;
+  vBreaks: number[];
+  hBreaks: number[];
+}
+
+const printOverlayBox = ref<PrintOverlayBox | null>(null);
+let overlayRafId = 0;
+let tableResizeObserver: ResizeObserver | null = null;
+
+function recomputePrintOverlay() {
+  const tableEl = gridTableEl.value;
+  if (!showPrintArea.value || !tableEl) {
+    printOverlayBox.value = null;
     return;
   }
-  borderMenuOpen.value = false;
+  const visRows = visibleRowIndices.value;
+  if (visRows.length === 0) {
+    printOverlayBox.value = null;
+    return;
+  }
+  const pageFirstRow = visRows[0];
+  const pageLastRow = visRows[visRows.length - 1];
+  const rng = overlayRange.value;
+  if (rng.end_row < pageFirstRow || rng.start_row > pageLastRow) {
+    printOverlayBox.value = null;
+    return;
+  }
+  const visR0 = Math.max(rng.start_row, pageFirstRow);
+  const visR1 = Math.min(rng.end_row, pageLastRow);
+
+  let left = ROW_HEADER_WIDTH;
+  for (let c = 0; c < rng.start_col; c++) {
+    left += getColWidth(c);
+  }
+  let width = 0;
+  for (let c = rng.start_col; c <= rng.end_col; c++) {
+    width += getColWidth(c);
+  }
+  width = Math.max(1, width);
+
+  const trs = tableEl.querySelectorAll("tbody > tr");
+  const firstTr = trs[visR0 - pageFirstRow] as HTMLElement | undefined;
+  const lastTr = trs[visR1 - pageFirstRow] as HTMLElement | undefined;
+  if (!firstTr || !lastTr) {
+    printOverlayBox.value = null;
+    return;
+  }
+  const tableRect = tableEl.getBoundingClientRect();
+  const r0Rect = firstTr.getBoundingClientRect();
+  const r1Rect = lastTr.getBoundingClientRect();
+  const top = r0Rect.top - tableRect.top;
+  const height = Math.max(1, r1Rect.bottom - r0Rect.top);
+
+  const metrics = getPaperMetrics(props.printConfig);
+  const pageW = Math.max(80, metrics.innerWidthPx - (props.printConfig.showHeaders ? 34 : 0));
+  const pageH = Math.max(80, metrics.innerHeightPx - (props.printConfig.showHeaders ? 24 : 0));
+
+  const sliceColWidths: number[] = [];
+  for (let c = rng.start_col; c <= rng.end_col; c++) {
+    sliceColWidths.push(getColWidth(c));
+  }
+  const sliceRowHeights: number[] = [];
+  for (let r = rng.start_row; r <= rng.end_row; r++) {
+    sliceRowHeights.push(activeSheet.value.row_heights?.[r] ?? 0);
+  }
+  const { scale, mode } = computeExcelPrintScale(sliceColWidths, sliceRowHeights, props.printConfig);
+
+  const vBreaks: number[] = [];
+  if (mode === "percent" || mode === "fit-height") {
+    const effPageW = pageW / scale;
+    let accW = 0;
+    let xOffset = 0;
+    for (let c = rng.start_col; c <= rng.end_col; c++) {
+      const w = getColWidth(c);
+      if (accW > 0 && accW + w > effPageW) {
+        vBreaks.push(xOffset);
+        accW = w;
+      } else {
+        accW += w;
+      }
+      xOffset += w;
+    }
+  }
+
+  const hBreaks: number[] = [];
+  if (mode === "percent" || mode === "fit-width") {
+    const effPageH = pageH / scale;
+    let accH = 0;
+    for (let idx = visR0 - pageFirstRow; idx <= visR1 - pageFirstRow; idx++) {
+      const trEl = trs[idx] as HTMLElement | undefined;
+      if (!trEl) continue;
+      const trRect = trEl.getBoundingClientRect();
+      const h = trRect.height;
+      if (accH > 0 && accH + h > effPageH) {
+        hBreaks.push(trRect.top - r0Rect.top);
+        accH = h;
+      } else {
+        accH += h;
+      }
+    }
+  }
+
+  const isExplicit = Boolean(explicitPrintArea.value);
+  printOverlayBox.value = {
+    left,
+    top,
+    width,
+    height,
+    clippedTop: rng.start_row < pageFirstRow,
+    clippedBottom: rng.end_row > pageLastRow,
+    isExplicit,
+    label: isExplicit
+      ? `打印区域 ${formatRangeRef(rng)}`
+      : `自动打印范围 ${formatRangeRef(rng)}`,
+    vBreaks,
+    hBreaks,
+  };
+}
+
+function scheduleOverlayRecompute() {
+  if (overlayRafId) cancelAnimationFrame(overlayRafId);
+  overlayRafId = requestAnimationFrame(() => {
+    overlayRafId = 0;
+    void nextTick(() => recomputePrintOverlay());
+  });
+}
+
+watch(
+  [
+    showPrintArea,
+    overlayRange,
+    visibleRowIndices,
+    () => props.printConfig,
+    () => activeSheet.value.col_widths,
+    () => activeSheet.value.row_heights,
+    () => activeSheet.value.merges,
+    () => activeSheet.value.cells,
+  ],
+  () => {
+    scheduleOverlayRecompute();
+  },
+  { deep: true, immediate: true }
+);
+
+function onGlobalPointerDown(e: PointerEvent) {
+  const target = e.target as Node | null;
+  if (borderMenuOpen.value) {
+    const insideBorder =
+      target &&
+      (borderMenuWrapEl.value?.contains(target) || borderPopoverEl.value?.contains(target));
+    if (!insideBorder) borderMenuOpen.value = false;
+  }
+  if (printAreaMenuOpen.value) {
+    const insidePrint =
+      target &&
+      (printAreaMenuWrapEl.value?.contains(target) || printAreaPopoverEl.value?.contains(target));
+    if (!insidePrint) printAreaMenuOpen.value = false;
+  }
 }
 
 onMounted(() => {
   window.addEventListener("mouseup", stopDragSelect);
   window.addEventListener("pointerdown", onGlobalPointerDown);
+  if (typeof ResizeObserver !== "undefined" && gridTableEl.value) {
+    tableResizeObserver = new ResizeObserver(() => scheduleOverlayRecompute());
+    tableResizeObserver.observe(gridTableEl.value);
+  }
+  scheduleOverlayRecompute();
 });
 
 onBeforeUnmount(() => {
   window.removeEventListener("mouseup", stopDragSelect);
   window.removeEventListener("pointerdown", onGlobalPointerDown);
+  if (tableResizeObserver) {
+    tableResizeObserver.disconnect();
+    tableResizeObserver = null;
+  }
+  if (overlayRafId) {
+    cancelAnimationFrame(overlayRafId);
+    overlayRafId = 0;
+  }
   if (resizingCol.value >= 0) {
     onResizeEnd();
   }
@@ -2698,40 +3100,66 @@ function finishPendingEdit() {
   onFormulaBarEnter();
 }
 
-function getPrintInfo(): { rows: number; cols: number; cells: number } {
-  const b = printBounds.value;
-  return { rows: b.rows, cols: b.cols, cells: b.rows * b.cols };
+function getPrintInfo(ignoreOverride?: boolean): {
+  rows: number;
+  cols: number;
+  cells: number;
+  hasPrintArea: boolean;
+  printAreaLabel: string | null;
+  usingPrintArea: boolean;
+} {
+  const range = getEffectiveRange(ignoreOverride);
+  const rows = range.end_row - range.start_row + 1;
+  const cols = range.end_col - range.start_col + 1;
+  const pa = explicitPrintArea.value;
+  const ignore = ignoreOverride ?? Boolean(props.printConfig.ignorePrintArea);
+  return {
+    rows,
+    cols,
+    cells: rows * cols,
+    hasPrintArea: Boolean(pa),
+    printAreaLabel: pa ? formatRangeRef(pa) : null,
+    usingPrintArea: Boolean(pa && !ignore),
+  };
 }
 
-function getPrintPreviewData(): ExcelPrintPreviewPayload {
+function getPrintPreviewData(ignoreOverride?: boolean): ExcelPrintPreviewPayload {
   finishPendingEdit();
   const sheet = activeSheet.value;
   ensureColWidths(sheet);
-  const b = printBounds.value;
-  const cols = Math.max(1, b.cols);
+  const range = getEffectiveRange(ignoreOverride);
+  const totalRows = range.end_row - range.start_row + 1;
+  const cols = Math.max(1, range.end_col - range.start_col + 1);
   const maxPreviewRows = Math.max(20, Math.floor(20_000 / cols));
-  const truncatedPreview = b.rows * cols > 20_000;
-  const rows = truncatedPreview ? Math.min(b.rows, maxPreviewRows) : b.rows;
+  const truncatedPreview = totalRows * cols > 20_000;
+  const rows = truncatedPreview ? Math.min(totalRows, maxPreviewRows) : totalRows;
+  const slice: MergeRange = {
+    start_row: range.start_row,
+    start_col: range.start_col,
+    end_row: range.start_row + rows - 1,
+    end_col: range.end_col,
+  };
   const colWidths: number[] = [];
-  for (let c = 0; c < cols; c++) {
+  for (let c = slice.start_col; c <= slice.end_col; c++) {
     colWidths.push(sheet.col_widths[c] ?? 108);
   }
   const rowHeights: number[] = [];
-  for (let r = 0; r < rows; r++) {
+  for (let r = slice.start_row; r <= slice.end_row; r++) {
     rowHeights.push(sheet.row_heights?.[r] ?? 0);
   }
   const cells: ExcelPrintCell[][] = [];
-  for (let r = 0; r < rows; r++) {
+  for (let r = slice.start_row; r <= slice.end_row; r++) {
     const rowCells: ExcelPrintCell[] = [];
-    for (let c = 0; c < cols; c++) {
-      const hidden = isHiddenByMerge(r, c, true);
-      const span = getMergeSpan(r, c);
+    for (let c = slice.start_col; c <= slice.end_col; c++) {
+      const m = getSliceCellMerge(r, c, slice);
+      const srcSt = m.hidden ? undefined : getCell(m.srcRow, m.srcCol)?.style;
       rowCells.push({
-        text: hidden ? "" : getDisplayValue(r, c),
-        hidden,
-        rowSpan: span?.rowSpan,
-        colSpan: span?.colSpan,
-        style: hidden ? {} : cellInlineStyle(r, c, true),
+        text: m.hidden ? "" : getDisplayValue(m.srcRow, m.srcCol),
+        hidden: m.hidden,
+        rowSpan: m.rowSpan,
+        colSpan: m.colSpan,
+        fontSizePt: srcSt?.font_size ?? undefined,
+        style: m.hidden ? {} : cellInlineStyle(m.srcRow, m.srcCol, true),
       });
     }
     cells.push(rowCells);
@@ -2741,7 +3169,11 @@ function getPrintPreviewData(): ExcelPrintPreviewPayload {
     sheetName: sheet.name,
     rows,
     cols,
-    totalRows: b.rows,
+    totalRows,
+    startRow: range.start_row,
+    startCol: range.start_col,
+    hasPrintArea: Boolean(explicitPrintArea.value),
+    printAreaLabel: explicitPrintArea.value ? formatRangeRef(explicitPrintArea.value) : null,
     truncatedPreview,
     colWidths,
     rowHeights,
@@ -2749,12 +3181,47 @@ function getPrintPreviewData(): ExcelPrintPreviewPayload {
   };
 }
 
-defineExpose({ finishPendingEdit, getPrintInfo, getPrintPreviewData });
+function getSheetPageSetup(): SheetPageSetup | null {
+  return activeSheet.value.page_setup ?? null;
+}
 
-function rowInlineStyle(r: number) {
+defineExpose({ finishPendingEdit, getPrintInfo, getPrintPreviewData, getSheetPageSetup });
+
+const excelPrintScale = computed(() => {
+  if (typeof props.resolvedPrintScale === "number" && Number.isFinite(props.resolvedPrintScale)) {
+    return props.resolvedPrintScale;
+  }
+  const colWidths = printSliceColIndices.value.map((c) => getColWidth(c));
+  const rowHeights = printSliceRowIndices.value.map(
+    (r) => activeSheet.value.row_heights?.[r] ?? 0
+  );
+  return computeExcelPrintScale(colWidths, rowHeights, props.printConfig).scale;
+});
+
+const excelPrintTableWidthPx = computed(() => {
+  const s = excelPrintScale.value;
+  const headerW = props.printConfig.showHeaders ? 34 : 0;
+  const colsSum = printSliceColIndices.value.reduce((sum, c) => sum + getColWidth(c), 0);
+  return Math.round((headerW + colsSum) * s * 100) / 100;
+});
+
+const excelPrintTableStyle = computed(() => {
+  const s = excelPrintScale.value;
+  return {
+    tableLayout: "fixed" as const,
+    width: `${excelPrintTableWidthPx.value}px`,
+    fontSize: `${(10 * s).toFixed(2)}pt`,
+    "--print-pad-y": `${(2.5 * s).toFixed(2)}px`,
+    "--print-pad-x": `${(4.5 * s).toFixed(2)}px`,
+  };
+});
+
+function rowInlineStyle(r: number, scale = 1) {
   const h = activeSheet.value.row_heights?.[r];
   if (typeof h === "number" && Number.isFinite(h) && h > 0) {
-    return { height: `${Math.round(h)}px` };
+    return {
+      height: scale === 1 ? `${Math.round(h)}px` : `${(h * scale).toFixed(2)}px`,
+    };
   }
   return {};
 }
@@ -2785,7 +3252,7 @@ function borderSideToCss(side?: CellBorderSide | null): string | undefined {
   }
 }
 
-function cellInlineStyle(r: number, c: number, forPrint = false) {
+function cellInlineStyle(r: number, c: number, forPrint = false, printScale?: number) {
   const st = getCell(r, c)?.style;
   const wrap = Boolean(st?.wrap_text) || getDisplayValue(r, c).includes("\n");
   const borders = st?.borders;
@@ -2843,7 +3310,13 @@ function cellInlineStyle(r: number, c: number, forPrint = false) {
     verticalAlign: st?.v_align || "middle",
     whiteSpace: wrap ? ("pre-wrap" as const) : undefined,
     wordBreak: wrap ? ("break-word" as const) : undefined,
-    fontSize: st?.font_size ? `${st.font_size}px` : undefined,
+    fontSize: !forPrint
+      ? st?.font_size
+        ? `${st.font_size}px`
+        : undefined
+      : typeof printScale === "number" && st?.font_size
+        ? `${(st.font_size * printScale).toFixed(2)}pt`
+        : undefined,
     color: st?.color || undefined,
     backgroundColor: st?.bg_color || undefined,
     borderTop,
@@ -2966,6 +3439,16 @@ function cellInlineStyle(r: number, c: number, forPrint = false) {
       >
         <Grid3x3 :size="12" />网格线
       </button>
+      <div ref="printAreaMenuWrapEl" class="border-menu-wrap">
+        <button
+          class="btn btn-outline btn-xs border-trigger-btn"
+          :class="{ active: printAreaMenuOpen || showPrintArea }"
+          @click="togglePrintAreaMenu"
+          title="显示、设置或清除打印区域"
+        >
+          <Printer :size="12" />打印区域<ChevronDown :size="11" />
+        </button>
+      </div>
       <div class="toolbar-divider"></div>
       <button class="btn btn-outline btn-xs" @click="insertRowBelow">
         <Plus :size="12" />插行
@@ -3020,11 +3503,13 @@ function cellInlineStyle(r: number, c: number, forPrint = false) {
 
     <!-- Screen interactive grid -->
     <div class="excel-grid-scroll screen-only">
-      <table
-        class="excel-grid"
-        :class="{ 'hide-gridlines': !showGridlines }"
-        :style="{ width: `${tableTotalWidth}px` }"
-      >
+      <div class="excel-grid-stage">
+        <table
+          ref="gridTableEl"
+          class="excel-grid"
+          :class="{ 'hide-gridlines': !showGridlines }"
+          :style="{ width: `${tableTotalWidth}px` }"
+        >
         <colgroup>
           <col :style="{ width: `${ROW_HEADER_WIDTH}px` }" />
           <col
@@ -3085,6 +3570,7 @@ function cellInlineStyle(r: number, c: number, forPrint = false) {
                     isCellInSelection(r, c) && !(r === selectedRow && c === selectedCol),
                   editing: editingCell?.row === r && editingCell?.col === c,
                   'wrap-cell': isWrapCell(r, c),
+                  'outside-print-area': isOutsideExplicitPrintArea(r, c),
                 }"
                 :rowspan="getMergeSpan(r, c)?.rowSpan"
                 :colspan="getMergeSpan(r, c)?.colSpan"
@@ -3141,6 +3627,37 @@ function cellInlineStyle(r: number, c: number, forPrint = false) {
           </tr>
         </tbody>
       </table>
+        <div
+          v-if="printOverlayBox"
+          class="print-area-overlay"
+          :class="{
+            'is-auto': !printOverlayBox.isExplicit,
+            'clipped-top': printOverlayBox.clippedTop,
+            'clipped-bottom': printOverlayBox.clippedBottom,
+          }"
+          :style="{
+            left: `${printOverlayBox.left}px`,
+            top: `${printOverlayBox.top}px`,
+            width: `${printOverlayBox.width}px`,
+            height: `${printOverlayBox.height}px`,
+          }"
+          aria-hidden="true"
+        >
+          <span class="print-area-badge">{{ printOverlayBox.label }}</span>
+          <span
+            v-for="(bx, idx) in printOverlayBox.vBreaks"
+            :key="`vb-${idx}`"
+            class="print-break-v"
+            :style="{ left: `${bx}px` }"
+          ></span>
+          <span
+            v-for="(by, idx) in printOverlayBox.hBreaks"
+            :key="`hb-${idx}`"
+            class="print-break-h"
+            :style="{ top: `${by}px` }"
+          ></span>
+        </div>
+      </div>
     </div>
 
     <!-- Border dropdown popover (fixed to avoid toolbar overflow clipping) -->
@@ -3229,26 +3746,80 @@ function cellInlineStyle(r: number, c: number, forPrint = false) {
       </div>
     </div>
 
+    <!-- Print-area dropdown popover -->
+    <div
+      v-if="printAreaMenuOpen"
+      ref="printAreaPopoverEl"
+      class="print-area-popover no-print"
+      :style="{ top: `${printAreaPopoverPos.top}px`, left: `${printAreaPopoverPos.left}px` }"
+      role="dialog"
+      aria-label="打印区域设置"
+      @mousedown.stop
+    >
+      <div class="border-popover-title">
+        {{ explicitPrintArea ? `当前打印区域：${formatRangeRef(explicitPrintArea)}` : "当前未设置自定义打印区域" }}
+      </div>
+      <button class="menu-item-btn" @click="showPrintArea = !showPrintArea">
+        <span>显示打印区域边界</span>
+        <span class="menu-check">{{ showPrintArea ? "✓" : "" }}</span>
+      </button>
+      <button class="menu-item-btn" @click="setSelectionAsPrintArea">
+        <span>将选区设为打印区域（{{ currentCellRef }}）</span>
+      </button>
+      <button
+        class="menu-item-btn"
+        :disabled="!explicitPrintArea"
+        @click="clearPrintArea"
+      >
+        <span>清除打印区域</span>
+      </button>
+      <div class="border-popover-sep"></div>
+      <button
+        class="menu-item-btn"
+        @click="
+          printAreaMenuOpen = false;
+          emit('request-print');
+        "
+      >
+        <span>打开打印预览...</span>
+      </button>
+    </div>
+
     <!-- Print-only table: mounted only right before printing -->
     <div v-if="printArmed" class="print-only">
-      <table class="excel-print-table" :class="{ 'show-grid': printConfig.showGrid }">
+      <table
+        class="excel-print-table"
+        :class="{ 'show-grid': printConfig.showGrid }"
+        :style="excelPrintTableStyle"
+      >
+        <colgroup>
+          <col
+            v-if="printConfig.showHeaders"
+            :style="{ width: `${(34 * excelPrintScale).toFixed(2)}px` }"
+          />
+          <col
+            v-for="c in printSliceColIndices"
+            :key="c"
+            :style="{ width: `${(getColWidth(c) * excelPrintScale).toFixed(2)}px` }"
+          />
+        </colgroup>
         <thead v-if="printConfig.showHeaders">
           <tr>
             <th></th>
-            <th v-for="c in printBounds.cols" :key="c">{{ colLabel(c - 1) }}</th>
+            <th v-for="c in printSliceColIndices" :key="c">{{ colLabel(c) }}</th>
           </tr>
         </thead>
         <tbody>
-          <tr v-for="r in printBounds.rows" :key="r" :style="rowInlineStyle(r - 1)">
-            <th v-if="printConfig.showHeaders">{{ r }}</th>
-            <template v-for="c in printBounds.cols" :key="c">
+          <tr v-for="r in printSliceRowIndices" :key="r" :style="rowInlineStyle(r, excelPrintScale)">
+            <th v-if="printConfig.showHeaders">{{ r + 1 }}</th>
+            <template v-for="c in printSliceColIndices" :key="c">
               <td
-                v-if="!isHiddenByMerge(r - 1, c - 1, true)"
-                :rowspan="getMergeSpan(r - 1, c - 1)?.rowSpan"
-                :colspan="getMergeSpan(r - 1, c - 1)?.colSpan"
-                :style="cellInlineStyle(r - 1, c - 1, true)"
+                v-if="!getPrintSliceCell(r, c).hidden"
+                :rowspan="getPrintSliceCell(r, c).rowSpan"
+                :colspan="getPrintSliceCell(r, c).colSpan"
+                :style="cellInlineStyle(getPrintSliceCell(r, c).srcRow, getPrintSliceCell(r, c).srcCol, true, excelPrintScale)"
               >
-                {{ getDisplayValue(r - 1, c - 1) }}
+                {{ getDisplayValue(getPrintSliceCell(r, c).srcRow, getPrintSliceCell(r, c).srcCol) }}
               </td>
             </template>
           </tr>
@@ -3471,6 +4042,11 @@ function cellInlineStyle(r: number, c: number, forPrint = false) {
   background: #ffffff;
 }
 
+.excel-grid-stage {
+  position: relative;
+  display: inline-block;
+}
+
 .excel-grid {
   border-collapse: separate;
   border-spacing: 0;
@@ -3491,7 +4067,7 @@ function cellInlineStyle(r: number, c: number, forPrint = false) {
 .excel-grid thead {
   position: sticky;
   top: 0;
-  z-index: 4;
+  z-index: 5;
   background: #f8fafc;
 }
 
@@ -3559,7 +4135,7 @@ function cellInlineStyle(r: number, c: number, forPrint = false) {
 .row-header {
   position: sticky;
   left: 0;
-  z-index: 2;
+  z-index: 4;
   text-align: center;
   padding: 0;
   overflow: visible;
@@ -3715,6 +4291,72 @@ function cellInlineStyle(r: number, c: number, forPrint = false) {
   user-select: text;
 }
 
+.grid-cell.outside-print-area {
+  background-image: linear-gradient(rgba(148, 163, 184, 0.14), rgba(148, 163, 184, 0.14));
+}
+
+.print-area-overlay {
+  position: absolute;
+  border: 2px dashed #2563eb;
+  pointer-events: none;
+  z-index: 3;
+  box-sizing: border-box;
+}
+
+.print-area-overlay.is-auto {
+  border-color: #64748b;
+}
+
+.print-area-overlay.clipped-top {
+  border-top-style: dotted;
+}
+
+.print-area-overlay.clipped-bottom {
+  border-bottom-style: dotted;
+}
+
+.print-area-badge {
+  position: absolute;
+  top: 2px;
+  right: 4px;
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: rgba(37, 99, 235, 0.9);
+  color: #ffffff;
+  font-size: 10.5px;
+  line-height: 1.4;
+  font-weight: 600;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.print-area-overlay.is-auto .print-area-badge {
+  background: rgba(71, 85, 105, 0.88);
+}
+
+.print-break-v {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 0;
+  border-left: 1px dashed rgba(37, 99, 235, 0.45);
+  pointer-events: none;
+}
+
+.print-break-h {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 0;
+  border-top: 1px dashed rgba(37, 99, 235, 0.45);
+  pointer-events: none;
+}
+
+.print-area-overlay.is-auto .print-break-v,
+.print-area-overlay.is-auto .print-break-h {
+  border-color: rgba(100, 116, 139, 0.4);
+}
+
 .cell-text {
   display: block;
   overflow: hidden;
@@ -3865,6 +4507,56 @@ function cellInlineStyle(r: number, c: number, forPrint = false) {
   border: none;
   background: transparent;
   cursor: pointer;
+}
+
+.print-area-popover {
+  position: fixed;
+  z-index: 260;
+  width: 236px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.print-area-popover .border-popover-title {
+  padding: 3px 6px;
+}
+
+.menu-item-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.menu-item-btn:hover:not(:disabled) {
+  background: var(--accent-excel-soft);
+  color: var(--accent-excel);
+}
+
+.menu-item-btn:disabled {
+  color: var(--text-muted);
+  cursor: not-allowed;
+}
+
+.menu-check {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--accent-excel);
 }
 
 .excel-sheet-tabs {
