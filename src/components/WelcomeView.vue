@@ -1,6 +1,8 @@
 <script setup lang="ts">
+import { ref } from "vue";
 import { AppWindow, FolderOpen, Clock, Trash2, Upload } from "lucide-vue-next";
 import FileTypeIcon from "./FileTypeIcon.vue";
+import ContextMenu, { type ContextMenuItem } from "./ContextMenu.vue";
 
 export interface RecentFileItem {
   path: string;
@@ -9,7 +11,7 @@ export interface RecentFileItem {
   openedAt: number;
 }
 
-defineProps<{
+const props = defineProps<{
   recentFiles: RecentFileItem[];
 }>();
 
@@ -20,9 +22,121 @@ const emit = defineEmits<{
   (e: "new-ppt"): void;
   (e: "new-markdown"): void;
   (e: "open-recent", path: string): void;
+  (e: "remove-recent", path: string): void;
   (e: "clear-recent"): void;
   (e: "open-default-apps"): void;
+  (e: "notice", text: string): void;
 }>();
+
+const ctxMenu = ref<{ open: boolean; x: number; y: number; items: ContextMenuItem[] }>({
+  open: false,
+  x: 0,
+  y: 0,
+  items: [],
+});
+
+async function copyRecentPath(path: string) {
+  try {
+    await navigator.clipboard.writeText(path);
+    emit("notice", "已复制文件路径");
+  } catch {
+    emit("notice", "复制路径失败，请检查系统剪贴板权限");
+  }
+}
+
+function onRecentContextMenu(item: RecentFileItem, e: MouseEvent) {
+  ctxMenu.value = {
+    open: true,
+    x: e.clientX,
+    y: e.clientY,
+    items: [
+      {
+        id: "welcome-recent-open",
+        label: "打开文件",
+        action: () => emit("open-recent", item.path),
+      },
+      {
+        id: "welcome-recent-copy",
+        label: "复制完整路径",
+        action: () => void copyRecentPath(item.path),
+      },
+      { kind: "divider" },
+      {
+        id: "welcome-recent-remove",
+        label: "从此列表移除",
+        action: () => emit("remove-recent", item.path),
+      },
+      {
+        id: "welcome-recent-clear",
+        label: "清空全部最近记录",
+        danger: true,
+        action: () => emit("clear-recent"),
+      },
+    ],
+  };
+}
+
+function onWelcomeContextMenu(e: MouseEvent) {
+  const items: ContextMenuItem[] = [
+    {
+      id: "welcome-open",
+      label: "打开本地文件...",
+      shortcut: "Ctrl+O",
+      action: () => emit("open-dialog"),
+    },
+    {
+      id: "welcome-new-group",
+      label: "新建文档",
+      children: [
+        {
+          id: "welcome-new-excel",
+          label: "电子表格 (.xlsx)",
+          action: () => emit("new-excel"),
+        },
+        {
+          id: "welcome-new-word",
+          label: "Word 文档 (.docx)",
+          action: () => emit("new-word"),
+        },
+        {
+          id: "welcome-new-ppt",
+          label: "演示文稿 (.pptx)",
+          action: () => emit("new-ppt"),
+        },
+        {
+          id: "welcome-new-markdown",
+          label: "Markdown (.md)",
+          action: () => emit("new-markdown"),
+        },
+      ],
+    },
+    { kind: "divider" },
+    {
+      id: "welcome-default-apps",
+      label: "设为默认打开软件...",
+      action: () => emit("open-default-apps"),
+    },
+  ];
+
+  if (props.recentFiles.length > 0) {
+    items.push(
+      { kind: "divider" },
+      {
+        id: "welcome-clear-recent",
+        label: "清空最近打开记录",
+        danger: true,
+        action: () => emit("clear-recent"),
+      }
+    );
+  }
+
+  ctxMenu.value = {
+    open: true,
+    x: e.clientX,
+    y: e.clientY,
+    items,
+  };
+}
 
 function formatTime(ts: number): string {
   const d = new Date(ts);
@@ -32,7 +146,7 @@ function formatTime(ts: number): string {
 </script>
 
 <template>
-  <div class="welcome-wrap">
+  <div class="welcome-wrap" @contextmenu.prevent="onWelcomeContextMenu">
     <div class="welcome-inner">
       <div class="welcome-header">
         <div class="welcome-head-row">
@@ -127,7 +241,11 @@ function formatTime(ts: number): string {
         </div>
         <ul class="recent-list">
           <li v-for="item in recentFiles" :key="item.path">
-            <button class="recent-row" @click="emit('open-recent', item.path)">
+            <button
+              class="recent-row"
+              @click="emit('open-recent', item.path)"
+              @contextmenu.prevent.stop="onRecentContextMenu(item, $event)"
+            >
               <FileTypeIcon :kind="item.kind" :ext="item.name" :size="20" />
               <div class="recent-meta">
                 <div class="recent-name">{{ item.name }}</div>
@@ -139,6 +257,14 @@ function formatTime(ts: number): string {
         </ul>
       </div>
     </div>
+
+    <ContextMenu
+      :open="ctxMenu.open"
+      :x="ctxMenu.x"
+      :y="ctxMenu.y"
+      :items="ctxMenu.items"
+      @close="ctxMenu.open = false"
+    />
   </div>
 </template>
 

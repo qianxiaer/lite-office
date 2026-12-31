@@ -771,6 +771,11 @@ export async function getAppVersion(): Promise<string> {
   return callInvoke<string>("get_app_version");
 }
 
+export async function filterExistingPaths(paths: string[]): Promise<string[]> {
+  if (paths.length === 0 || !isTauriRuntime()) return paths;
+  return callInvoke<string[]>("filter_existing_paths", { paths });
+}
+
 export async function checkForUpdates(): Promise<UpdateCheckResult> {
   return callInvoke<UpdateCheckResult>("check_for_updates");
 }

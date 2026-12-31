@@ -68,6 +68,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_launch_files,
             commands::common::list_system_fonts,
+            commands::common::filter_existing_paths,
             commands::excel::open_spreadsheet,
             commands::excel::save_spreadsheet,
             commands::excel::create_spreadsheet,

@@ -56,6 +56,7 @@ import {
   createBlankSpreadsheet,
   createDocx,
   downloadUpdate,
+  filterExistingPaths,
   getAppVersion,
   getAssociationStatus,
   getLaunchFiles,
@@ -310,16 +311,53 @@ function loadRecent() {
 }
 
 function removeRecent(path: string) {
-  recentFiles.value = recentFiles.value.filter((x) => x.path !== path);
+  const key = pathKey(path);
+  recentFiles.value = recentFiles.value.filter((x) => pathKey(x.path) !== key);
   try {
-    localStorage.setItem(RECENT_KEY, JSON.stringify(recentFiles.value));
+    if (recentFiles.value.length === 0) {
+      localStorage.removeItem(RECENT_KEY);
+    } else {
+      localStorage.setItem(RECENT_KEY, JSON.stringify(recentFiles.value));
+    }
   } catch {
     // ignore storage errors
   }
 }
 
+let pruningRecent = false;
+async function pruneMissingRecentFiles() {
+  if (pruningRecent || recentFiles.value.length === 0) return;
+  pruningRecent = true;
+  try {
+    const paths = recentFiles.value.map((x) => x.path);
+    const checkedKeys = new Set(paths.map(pathKey));
+    const existing = await filterExistingPaths(paths);
+    const existingKeys = new Set(existing.map(pathKey));
+    const next = recentFiles.value.filter(
+      (item) => existingKeys.has(pathKey(item.path)) || !checkedKeys.has(pathKey(item.path))
+    );
+    if (next.length !== recentFiles.value.length) {
+      recentFiles.value = next;
+      try {
+        if (next.length === 0) {
+          localStorage.removeItem(RECENT_KEY);
+        } else {
+          localStorage.setItem(RECENT_KEY, JSON.stringify(next));
+        }
+      } catch {
+        // ignore storage errors
+      }
+    }
+  } catch {
+    // non-fatal cleanup failure
+  } finally {
+    pruningRecent = false;
+  }
+}
+
 function recordRecent(path: string, name: string, kind: "excel" | "word" | "markdown" | "ppt") {
-  const list = recentFiles.value.filter((x) => x.path !== path);
+  const key = pathKey(path);
+  const list = recentFiles.value.filter((x) => pathKey(x.path) !== key);
   list.unshift({ path, name, kind, openedAt: Date.now() });
   recentFiles.value = list.slice(0, 12);
   try {
@@ -470,8 +508,17 @@ async function openFileByPathNow(path: string) {
       for (const warning of data.warnings || []) toast(warning, "info");
     }
   } catch (err) {
-    toast(err instanceof Error ? err.message : String(err), "error");
-    removeRecent(path); // stale recent entry (moved/deleted file)
+    const msg = errText(err);
+    if (
+      /os error 2\b|os error 3\b|系统找不到指定的文件|系统找不到指定的路径|no such file/i.test(
+        msg
+      )
+    ) {
+      removeRecent(path);
+      toast("文件已移动或删除，已自动从最近打开列表移除", "info");
+    } else {
+      toast(msg, "error");
+    }
   } finally {
     busyMsg.value = null;
   }
@@ -1776,10 +1823,38 @@ function onWindowDrop(e: DragEvent) {
   isDragging.value = false;
 }
 
+function onGlobalContextMenu(e: MouseEvent) {
+  if (e.defaultPrevented) return;
+  const target = e.target as HTMLElement | null;
+  if (
+    target?.closest(
+      "input, textarea, [contenteditable=''], [contenteditable='true'], [contenteditable='plaintext-only']"
+    )
+  ) {
+    return;
+  }
+  e.preventDefault();
+}
+
+function onWindowFocus() {
+  if (!activeTab.value) {
+    void pruneMissingRecentFiles();
+  }
+}
+
+watch(activeTab, (tab) => {
+  if (!tab) {
+    void pruneMissingRecentFiles();
+  }
+});
+
 onMounted(async () => {
   loadRecent();
+  void pruneMissingRecentFiles();
   refreshPrinters();
   window.addEventListener("keydown", onGlobalKeydown);
+  window.addEventListener("contextmenu", onGlobalContextMenu);
+  window.addEventListener("focus", onWindowFocus);
   window.addEventListener("dragover", onWindowDragOver);
   window.addEventListener("dragleave", onWindowDragLeave);
   window.addEventListener("drop", onWindowDrop);
@@ -1844,6 +1919,8 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   window.removeEventListener("keydown", onGlobalKeydown);
+  window.removeEventListener("contextmenu", onGlobalContextMenu);
+  window.removeEventListener("focus", onWindowFocus);
   window.removeEventListener("dragover", onWindowDragOver);
   window.removeEventListener("dragleave", onWindowDragLeave);
   window.removeEventListener("drop", onWindowDrop);
@@ -2033,8 +2110,10 @@ onBeforeUnmount(() => {
         @new-ppt="handleNewPpt"
         @new-markdown="handleNewMarkdown"
         @open-recent="openFileByPath"
+        @remove-recent="removeRecent"
         @clear-recent="clearRecent"
         @open-default-apps="openDefaultAppsModal"
+        @notice="toast($event, 'info')"
       />
 
       <template v-for="tab in tabs" :key="tab.id">

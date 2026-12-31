@@ -783,6 +783,27 @@ pub async fn list_system_fonts() -> Result<Vec<SystemFontItem>, String> {
     run_blocking(|| Ok(list_system_fonts_inner())).await
 }
 
+const SUPPORTED_RECENT_EXTS: &[&str] = &[
+    "xlsx", "xlsm", "xls", "csv", "docx", "doc", "pptx", "ppt", "md", "markdown",
+];
+
+pub fn filter_existing_paths_inner(paths: Vec<String>) -> Vec<String> {
+    paths
+        .into_iter()
+        .take(64)
+        .filter(|raw| {
+            validate_path_with_ext(raw, SUPPORTED_RECENT_EXTS)
+                .map(|p| p.is_file())
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
+#[tauri::command]
+pub async fn filter_existing_paths(paths: Vec<String>) -> Result<Vec<String>, String> {
+    run_blocking(move || Ok(filter_existing_paths_inner(paths))).await
+}
+
 /// Unique temp dir for tests (parallel-safe, unlike fixed names).
 #[cfg(test)]
 pub fn unique_test_dir(tag: &str) -> PathBuf {
@@ -910,5 +931,34 @@ mod tests {
         let fonts = list_system_fonts_inner();
         assert!(!fonts.is_empty());
         assert!(fonts.iter().all(|f| !f.family.is_empty() && !f.css_family.is_empty()));
+    }
+
+    #[test]
+    fn filter_existing_paths_keeps_only_existing_supported_files() {
+        let dir = unique_test_dir("recent_filter");
+        let existing_xlsx = dir.join("ok.xlsx");
+        let existing_docx = dir.join("doc.docx");
+        let existing_exe = dir.join("bad.exe");
+        let missing_xlsx = dir.join("missing.xlsx");
+        fs::write(&existing_xlsx, b"x").unwrap();
+        fs::write(&existing_docx, b"d").unwrap();
+        fs::write(&existing_exe, b"e").unwrap();
+
+        let input = vec![
+            existing_xlsx.to_string_lossy().into_owned(),
+            missing_xlsx.to_string_lossy().into_owned(),
+            existing_docx.to_string_lossy().into_owned(),
+            existing_exe.to_string_lossy().into_owned(),
+            r"\\server\share\net.xlsx".to_string(),
+        ];
+        let out = filter_existing_paths_inner(input);
+        assert_eq!(
+            out,
+            vec![
+                existing_xlsx.to_string_lossy().into_owned(),
+                existing_docx.to_string_lossy().into_owned(),
+            ]
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
