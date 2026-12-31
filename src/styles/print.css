@@ -178,7 +178,7 @@
 
   .excel-print-table th,
   .excel-print-table td {
-    padding: var(--print-pad-y, 2.5px) var(--print-pad-x, 4.5px);
+    padding: var(--print-pad-y, 1.5px) var(--print-pad-x, 3px);
     line-height: 1.25;
     box-sizing: border-box;
     word-break: break-word;

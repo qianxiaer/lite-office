@@ -44,6 +44,7 @@ const DefaultAppsModal = defineAsyncComponent(
 const UpdateModal = defineAsyncComponent(
   () => import("./components/UpdateModal.vue")
 );
+type PatchBlockUpdate = import("./api/office").PatchBlockUpdate;
 type WordWorkspaceInstance = InstanceType<typeof WordWorkspace>;
 type ExcelEditorInstance = InstanceType<typeof ExcelEditor>;
 type MarkdownWorkspaceInstance = InstanceType<typeof MarkdownWorkspace>;
@@ -167,6 +168,9 @@ const printConfig = ref<PrintConfig>({
   sheetMarginsMm: null,
   showGrid: true,
   showHeaders: false,
+  horizontalCentered: false,
+  verticalCentered: false,
+  showPageNumbers: false,
   pageRange: "",
   pptIncludeNotes: false,
   ignorePrintArea: false,
@@ -838,6 +842,9 @@ async function saveTab(tab: OfficeTab, forceSaveAs = false): Promise<boolean> {
           expected_modified_ms: expectedModified,
           force_overwrite: forceOverwrite,
           load_incomplete: Boolean(tab.excel?.load_incomplete),
+          default_font_family: tab.excel?.default_font_family ?? null,
+          default_font_size: tab.excel?.default_font_size ?? null,
+          col_width_mdw: tab.excel?.col_width_mdw ?? null,
         });
       // Backend confirm gates: each may be confirmed and retried at most
       // once, so a persistent gate error surfaces instead of looping.
@@ -1066,7 +1073,7 @@ async function saveActiveTab(forceSaveAs = false) {
   await saveTab(tab, forceSaveAs);
 }
 
-async function handleWordApplyPatch(tab: OfficeTab, updates: { id: number; text: string }[]) {
+async function handleWordApplyPatch(tab: OfficeTab, updates: PatchBlockUpdate[]) {
   if (tab.kind !== "word" || !tab.word?.working_docx_path) return;
   if (savingTabs.value.has(tab.id)) return;
   wordRefs.get(tab.id)?.commitInlineEdit();
@@ -1211,6 +1218,10 @@ async function openPrintModal() {
       excelScaleMode,
       excelScalePercent,
       fitWidth,
+      showGrid: ps?.grid_lines ?? printConfig.value.showGrid,
+      showHeaders: ps?.headings ?? printConfig.value.showHeaders,
+      horizontalCentered: Boolean(ps?.horizontal_centered),
+      verticalCentered: Boolean(ps?.vertical_centered),
       pageRange: "",
       ignorePrintArea: false,
     };
@@ -1311,7 +1322,10 @@ function applyDynamicPrintStyle() {
     cfg.margin === "sheet" && cfg.sheetMarginsMm
       ? `${cfg.sheetMarginsMm.top}mm ${cfg.sheetMarginsMm.right}mm ${cfg.sheetMarginsMm.bottom}mm ${cfg.sheetMarginsMm.left}mm`
       : marginMap[cfg.margin === "sheet" ? "normal" : cfg.margin];
-  styleEl.textContent = `@media print { @page { size: ${cfg.paperSize} ${cfg.orientation}; margin: ${m}; } }`;
+  const pageFooterCss = cfg.showPageNumbers
+    ? `@bottom-center { content: "第 " counter(page) " 页 / 共 " counter(pages) " 页"; font-size: 9pt; color: #475569; }`
+    : "";
+  styleEl.textContent = `@media print { @page { size: ${cfg.paperSize} ${cfg.orientation}; margin: ${m}; ${pageFooterCss} } }`;
 }
 
 async function executePrint() {

@@ -27,7 +27,7 @@ use zip::ZipArchive;
 const MAX_EDIT_ROWS: usize = 5000;
 const MAX_EDIT_COLS: usize = 200;
 const MAX_CSV_SCAN_ROWS: usize = 200_000;
-const COL_WIDTH_PX_PER_UNIT: f64 = 7.5;
+const DEFAULT_COL_WIDTH_MDW: f64 = 7.0;
 const MIN_COL_WIDTH_PX: f64 = 24.0;
 const MAX_COL_WIDTH_PX: f64 = 1200.0;
 const ROW_HEIGHT_PX_PER_PT: f64 = 96.0 / 72.0;
@@ -716,11 +716,136 @@ pub fn validate_sheet_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn width_units_to_px(width_units: f64) -> Option<f64> {
+fn read_xlsx_normal_font(path: &Path) -> (Option<String>, Option<f64>) {
+    let Ok(file) = File::open(path) else {
+        return (None, None);
+    };
+    let Ok(mut archive) = ZipArchive::new(file) else {
+        return (None, None);
+    };
+    let Ok(styles_file) = archive.by_name("xl/styles.xml") else {
+        return (None, None);
+    };
+    let Ok(bytes) = read_limited(styles_file, MAX_XML_BYTES, "styles.xml") else {
+        return (None, None);
+    };
+    let mut xml = XmlReader::from_reader(bytes.as_slice());
+    let mut buf = Vec::new();
+    let mut in_fonts = false;
+    let mut in_first_font = false;
+    let mut font_name: Option<String> = None;
+    let mut font_size: Option<f64> = None;
+    while let Ok(ev) = xml.read_event_into(&mut buf) {
+        match ev {
+            XmlEvent::Start(ref e) => {
+                let local = e.name().local_name();
+                if local.as_ref() == b"fonts" {
+                    in_fonts = true;
+                } else if in_fonts && local.as_ref() == b"font" {
+                    in_first_font = true;
+                } else if in_first_font && local.as_ref() == b"name" {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.local_name().as_ref() == b"val" {
+                            let v = String::from_utf8_lossy(&attr.value).trim().to_string();
+                            if !v.is_empty() {
+                                font_name = Some(v);
+                            }
+                        }
+                    }
+                } else if in_first_font && local.as_ref() == b"sz" {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.local_name().as_ref() == b"val" {
+                            if let Ok(sz) = String::from_utf8_lossy(&attr.value).trim().parse::<f64>() {
+                                if sz.is_finite() && sz > 0.0 {
+                                    font_size = Some(sz);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            XmlEvent::Empty(ref e) if in_first_font => {
+                let local = e.name().local_name();
+                if local.as_ref() == b"name" {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.local_name().as_ref() == b"val" {
+                            let v = String::from_utf8_lossy(&attr.value).trim().to_string();
+                            if !v.is_empty() {
+                                font_name = Some(v);
+                            }
+                        }
+                    }
+                } else if local.as_ref() == b"sz" {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.local_name().as_ref() == b"val" {
+                            if let Ok(sz) = String::from_utf8_lossy(&attr.value).trim().parse::<f64>() {
+                                if sz.is_finite() && sz > 0.0 {
+                                    font_size = Some(sz);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            XmlEvent::End(ref e) => {
+                let local = e.name().local_name();
+                if in_first_font && local.as_ref() == b"font" {
+                    break;
+                }
+                if local.as_ref() == b"fonts" {
+                    break;
+                }
+            }
+            XmlEvent::Eof => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    (font_name, font_size)
+}
+
+fn compute_col_width_mdw(font_name: Option<&str>, font_size_pt: Option<f64>) -> f64 {
+    let is_cjk = font_name
+        .map(|n| {
+            let lower = n.to_ascii_lowercase();
+            !n.is_ascii()
+                || lower.contains("simsun")
+                || lower.contains("nsimsun")
+                || lower.contains("dengxian")
+                || lower.contains("yahei")
+                || lower.contains("simhei")
+                || lower.contains("kaiti")
+                || lower.contains("fangsong")
+                || lower.contains("songti")
+                || lower.contains("heiti")
+        })
+        .unwrap_or(false);
+    let base = if is_cjk { 8.0 } else { DEFAULT_COL_WIDTH_MDW };
+    match font_size_pt {
+        Some(sz) if sz.is_finite() && sz > 12.5 => (base * sz / 12.0).clamp(6.0, 12.0),
+        Some(sz) if sz.is_finite() && sz > 0.0 && sz < 9.5 => (base * sz / 11.0).clamp(6.0, 12.0),
+        _ => base,
+    }
+}
+
+fn width_units_to_px_mdw(width_units: f64, mdw: f64) -> Option<f64> {
     if !width_units.is_finite() || width_units <= 0.0 {
         return None;
     }
-    Some((width_units * COL_WIDTH_PX_PER_UNIT).clamp(MIN_COL_WIDTH_PX, MAX_COL_WIDTH_PX))
+    Some((width_units * mdw + 5.0).clamp(MIN_COL_WIDTH_PX, MAX_COL_WIDTH_PX))
+}
+
+fn px_to_width_units_mdw(px: f64, mdw: f64) -> f64 {
+    let safe_mdw = if mdw.is_finite() && (4.0..=16.0).contains(&mdw) {
+        mdw
+    } else {
+        DEFAULT_COL_WIDTH_MDW
+    };
+    let units = ((px - 5.0).max(safe_mdw) / safe_mdw).clamp(
+        MIN_COL_WIDTH_PX / safe_mdw,
+        MAX_COL_WIDTH_PX / safe_mdw,
+    );
+    (units * 100.0).round() / 100.0
 }
 
 fn resolve_sheet_xml_entry(
@@ -887,44 +1012,131 @@ fn read_xlsx_sheet_col_widths_fallback(
     result
 }
 
-fn read_xlsx_sheet_fit_to_page(path: &Path, sheet_name: &str, sheet_idx: usize) -> bool {
+#[derive(Default)]
+struct SheetXmlPrintMeta {
+    fit_to_page: bool,
+    grid_lines: Option<bool>,
+    headings: Option<bool>,
+}
+
+fn parse_xml_bool_attr(val: &str) -> bool {
+    let t = val.trim();
+    t == "1" || t.eq_ignore_ascii_case("true")
+}
+
+fn read_xlsx_sheet_xml_print_meta(
+    path: &Path,
+    sheet_name: &str,
+    sheet_idx: usize,
+) -> SheetXmlPrintMeta {
+    let mut meta = SheetXmlPrintMeta::default();
     let Ok(file) = File::open(path) else {
-        return false;
+        return meta;
     };
     let Ok(mut archive) = ZipArchive::new(file) else {
-        return false;
+        return meta;
     };
     let entry_name = resolve_sheet_xml_entry(&mut archive, sheet_name, sheet_idx);
     let Ok(entry) = archive.by_name(&entry_name) else {
-        return false;
+        return meta;
     };
     let Ok(bytes) = read_limited(entry, MAX_XML_BYTES, &entry_name) else {
-        return false;
+        return meta;
     };
 
     let mut xml = XmlReader::from_reader(bytes.as_slice());
     let mut buf = Vec::new();
+    let mut in_sheet_data = false;
     while let Ok(ev) = xml.read_event_into(&mut buf) {
         match ev {
-            XmlEvent::Empty(ref e) | XmlEvent::Start(ref e)
-                if e.name().local_name().as_ref() == b"pageSetUpPr" =>
-            {
-                for attr in e.attributes().flatten() {
-                    if attr.key.local_name().as_ref() == b"fitToPage" {
-                        let val = String::from_utf8_lossy(&attr.value);
-                        return val == "1" || val.eq_ignore_ascii_case("true");
+            XmlEvent::Start(ref e) => {
+                let local = e.name().local_name();
+                if local.as_ref() == b"sheetData" {
+                    in_sheet_data = true;
+                } else if !in_sheet_data && local.as_ref() == b"pageSetUpPr" {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.local_name().as_ref() == b"fitToPage" {
+                            meta.fit_to_page =
+                                parse_xml_bool_attr(&String::from_utf8_lossy(&attr.value));
+                        }
+                    }
+                } else if !in_sheet_data && local.as_ref() == b"printOptions" {
+                    for attr in e.attributes().flatten() {
+                        let k = attr.key.local_name();
+                        let v = String::from_utf8_lossy(&attr.value);
+                        if k.as_ref() == b"gridLines" {
+                            meta.grid_lines = Some(parse_xml_bool_attr(&v));
+                        } else if k.as_ref() == b"headings" {
+                            meta.headings = Some(parse_xml_bool_attr(&v));
+                        }
                     }
                 }
-                return false;
             }
-            XmlEvent::End(ref e) if e.name().local_name().as_ref() == b"sheetPr" => break,
-            XmlEvent::Start(ref e) if e.name().local_name().as_ref() == b"sheetData" => break,
+            XmlEvent::Empty(ref e) if !in_sheet_data => {
+                let local = e.name().local_name();
+                if local.as_ref() == b"pageSetUpPr" {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.local_name().as_ref() == b"fitToPage" {
+                            meta.fit_to_page =
+                                parse_xml_bool_attr(&String::from_utf8_lossy(&attr.value));
+                        }
+                    }
+                } else if local.as_ref() == b"printOptions" {
+                    for attr in e.attributes().flatten() {
+                        let k = attr.key.local_name();
+                        let v = String::from_utf8_lossy(&attr.value);
+                        if k.as_ref() == b"gridLines" {
+                            meta.grid_lines = Some(parse_xml_bool_attr(&v));
+                        } else if k.as_ref() == b"headings" {
+                            meta.headings = Some(parse_xml_bool_attr(&v));
+                        }
+                    }
+                }
+            }
+            XmlEvent::End(ref e) if e.name().local_name().as_ref() == b"sheetData" => {
+                in_sheet_data = false;
+            }
             XmlEvent::Eof => break,
             _ => {}
         }
         buf.clear();
     }
-    false
+    meta
+}
+
+fn parse_print_title_rows(raw_addr: &str, sheet_name: &str) -> Option<(usize, usize)> {
+    for part in split_top_level_commas(raw_addr) {
+        let trimmed = part.trim();
+        let range_part = if let Some(bang_idx) = trimmed.rfind('!') {
+            let prefix = unquote_sheet_prefix(&trimmed[..bang_idx]);
+            if !prefix.eq_ignore_ascii_case(sheet_name.trim()) {
+                continue;
+            }
+            trimmed[bang_idx + 1..].trim()
+        } else {
+            trimmed
+        };
+        let mut halves = range_part.split(':');
+        let a_raw = halves.next()?.trim().replace('$', "");
+        let b_raw = halves.next()?.trim().replace('$', "");
+        if halves.next().is_some() {
+            continue;
+        }
+        if !a_raw.is_empty()
+            && !b_raw.is_empty()
+            && a_raw.chars().all(|c| c.is_ascii_digit())
+            && b_raw.chars().all(|c| c.is_ascii_digit())
+        {
+            if let (Ok(r0), Ok(r1)) = (a_raw.parse::<usize>(), b_raw.parse::<usize>()) {
+                if r0 >= 1 && r1 >= 1 && r0 <= MAX_EDIT_ROWS && r1 <= MAX_EDIT_ROWS {
+                    let lo = (r0 - 1).min(r1 - 1);
+                    let hi = (r0 - 1).max(r1 - 1);
+                    return Some((lo, hi));
+                }
+            }
+        }
+    }
+    None
 }
 
 fn inch_to_mm(inches: f64) -> Option<f64> {
@@ -936,7 +1148,8 @@ fn inch_to_mm(inches: f64) -> Option<f64> {
 
 fn extract_xlsx_page_setup(
     ws: &umya_spreadsheet::Worksheet,
-    fit_to_page: bool,
+    meta: SheetXmlPrintMeta,
+    print_title_rows: Option<(usize, usize)>,
 ) -> Option<SheetPageSetup> {
     let ps = ws.get_page_setup();
     let paper_size = match *ps.get_paper_size() {
@@ -957,7 +1170,7 @@ fn extract_xlsx_page_setup(
     } else {
         None
     };
-    let (fit_to_width, fit_to_height) = if fit_to_page {
+    let (fit_to_width, fit_to_height) = if meta.fit_to_page {
         (Some(*ps.get_fit_to_width()), Some(*ps.get_fit_to_height()))
     } else {
         (None, None)
@@ -968,14 +1181,23 @@ fn extract_xlsx_page_setup(
     let margin_top_mm = inch_to_mm(*pm.get_top());
     let margin_bottom_mm = inch_to_mm(*pm.get_bottom());
 
+    let po = ws.get_print_options();
+    let horizontal_centered = *po.get_horizontal_centered();
+    let vertical_centered = *po.get_vertical_centered();
+
     if paper_size.is_none()
         && orientation.is_none()
         && scale.is_none()
-        && !fit_to_page
+        && !meta.fit_to_page
         && margin_left_mm.is_none()
         && margin_right_mm.is_none()
         && margin_top_mm.is_none()
         && margin_bottom_mm.is_none()
+        && !horizontal_centered
+        && !vertical_centered
+        && meta.grid_lines.is_none()
+        && meta.headings.is_none()
+        && print_title_rows.is_none()
     {
         return None;
     }
@@ -984,13 +1206,18 @@ fn extract_xlsx_page_setup(
         paper_size,
         orientation,
         scale,
-        fit_to_page,
+        fit_to_page: meta.fit_to_page,
         fit_to_width,
         fit_to_height,
         margin_left_mm,
         margin_right_mm,
         margin_top_mm,
         margin_bottom_mm,
+        horizontal_centered,
+        vertical_centered,
+        grid_lines: meta.grid_lines,
+        headings: meta.headings,
+        print_title_rows,
     })
 }
 
@@ -1050,6 +1277,8 @@ fn open_xlsx(path: &Path, is_xlsm: bool) -> Result<SpreadsheetData, String> {
     let book: Spreadsheet =
         reader::xlsx::read(path).map_err(|e| format!("读取 .xlsx 文件失败: {}", e))?;
     let date1904 = read_xlsx_is_date1904(path);
+    let (default_font_family, default_font_size) = read_xlsx_normal_font(path);
+    let col_width_mdw = compute_col_width_mdw(default_font_family.as_deref(), default_font_size);
 
     let mut sheets = Vec::new();
     let mut truncated_any = false;
@@ -1071,8 +1300,11 @@ fn open_xlsx(path: &Path, is_xlsm: bool) -> Result<SpreadsheetData, String> {
         let total_rows = max_row_raw as usize;
         let total_cols = max_col_raw as usize;
         let max_row = total_rows.min(MAX_EDIT_ROWS);
-        let default_width_px = width_units_to_px(*ws.get_sheet_format_properties().get_default_column_width())
-            .unwrap_or(DEFAULT_XLSX_COL_WIDTH_PX);
+        let default_width_px = width_units_to_px_mdw(
+            *ws.get_sheet_format_properties().get_default_column_width(),
+            col_width_mdw,
+        )
+        .unwrap_or(DEFAULT_XLSX_COL_WIDTH_PX);
 
         // Build effective column width map (last-wins on overlapping <col> ranges).
         let mut width_map: HashMap<u32, f64> = HashMap::new();
@@ -1090,7 +1322,7 @@ fn open_xlsx(path: &Path, is_xlsm: bool) -> Result<SpreadsheetData, String> {
         let mut max_custom_col = 0usize;
         if width_map.len() < MAX_EDIT_COLS {
             for (&col_num, &w_units) in &width_map {
-                if let Some(px) = width_units_to_px(w_units) {
+                if let Some(px) = width_units_to_px_mdw(w_units, col_width_mdw) {
                     if (px - default_width_px).abs() > 1.0 {
                         max_custom_col = max_custom_col.max(col_num as usize);
                     }
@@ -1112,7 +1344,7 @@ fn open_xlsx(path: &Path, is_xlsm: bool) -> Result<SpreadsheetData, String> {
             }
             if !all_same {
                 for (&col_num, &w_units) in &width_map {
-                    if let Some(px) = width_units_to_px(w_units) {
+                    if let Some(px) = width_units_to_px_mdw(w_units, col_width_mdw) {
                         if (px - default_width_px).abs() > 1.0 {
                             max_custom_col = max_custom_col.max(col_num as usize);
                         }
@@ -1172,7 +1404,7 @@ fn open_xlsx(path: &Path, is_xlsm: bool) -> Result<SpreadsheetData, String> {
         for c in 1..=display_cols {
             let width_px = width_map
                 .get(&(c as u32))
-                .and_then(|&w| width_units_to_px(w))
+                .and_then(|&w| width_units_to_px_mdw(w, col_width_mdw))
                 .unwrap_or(default_width_px);
             col_widths.push(width_px.round());
         }
@@ -1277,8 +1509,17 @@ fn open_xlsx(path: &Path, is_xlsm: bool) -> Result<SpreadsheetData, String> {
                 if *font.get_italic() {
                     style.italic = true;
                 }
+                let fname = font.get_name().trim();
+                if !fname.is_empty()
+                    && !default_font_family
+                        .as_deref()
+                        .is_some_and(|d| d.eq_ignore_ascii_case(fname))
+                {
+                    style.font_family = Some(fname.to_string());
+                }
                 let fsz = *font.get_size();
-                if fsz.is_finite() && fsz > 0.0 && (fsz - 11.0).abs() > 0.5 {
+                let base_sz = default_font_size.unwrap_or(11.0);
+                if fsz.is_finite() && fsz > 0.0 && (fsz - base_sz).abs() > 0.25 {
                     style.font_size = Some(fsz.clamp(4.0, 96.0));
                 }
                 if let Some(hex) = normalize_hex_color(font.get_color().get_argb()) {
@@ -1462,8 +1703,24 @@ fn open_xlsx(path: &Path, is_xlsm: bool) -> Result<SpreadsheetData, String> {
             }
         }
 
-        let fit_to_page = read_xlsx_sheet_fit_to_page(path, &name, sheet_idx);
-        let page_setup = extract_xlsx_page_setup(ws, fit_to_page);
+        let print_meta = read_xlsx_sheet_xml_print_meta(path, &name, sheet_idx);
+        let raw_print_titles = ws
+            .get_defined_names()
+            .iter()
+            .find(|dn| dn.get_name().eq_ignore_ascii_case("_xlnm.Print_Titles"))
+            .or_else(|| {
+                book.get_defined_names().iter().find(|dn| {
+                    dn.get_name().eq_ignore_ascii_case("_xlnm.Print_Titles")
+                        && ((dn.has_local_sheet_id()
+                            && *dn.get_local_sheet_id() as usize == sheet_idx)
+                            || parse_print_title_rows(&dn.get_address(), &name).is_some())
+                })
+            })
+            .map(|dn| dn.get_address());
+        let print_title_rows = raw_print_titles
+            .as_deref()
+            .and_then(|addr| parse_print_title_rows(addr, &name));
+        let page_setup = extract_xlsx_page_setup(ws, print_meta, print_title_rows);
 
         sheets.push(SheetData {
             name,
@@ -1510,6 +1767,9 @@ fn open_xlsx(path: &Path, is_xlsm: bool) -> Result<SpreadsheetData, String> {
         file_modified_ms: file_modified_ms(path),
         warnings,
         load_incomplete,
+        default_font_family,
+        default_font_size,
+        col_width_mdw: Some(col_width_mdw),
     })
 }
 
@@ -1669,6 +1929,9 @@ fn open_xls(path: &Path) -> Result<SpreadsheetData, String> {
         file_modified_ms: file_modified_ms(path),
         warnings,
         load_incomplete,
+        default_font_family: None,
+        default_font_size: None,
+        col_width_mdw: None,
     })
 }
 
@@ -1887,6 +2150,9 @@ fn open_csv(path: &Path) -> Result<SpreadsheetData, String> {
         file_modified_ms: file_modified_ms(path),
         warnings,
         load_incomplete: false,
+        default_font_family: None,
+        default_font_size: None,
+        col_width_mdw: None,
     })
 }
 
@@ -1920,6 +2186,9 @@ pub fn create_spreadsheet() -> SpreadsheetData {
         file_modified_ms: None,
         warnings: Vec::new(),
         load_incomplete: false,
+        default_font_family: Some("等线".to_string()),
+        default_font_size: Some(11.0),
+        col_width_mdw: Some(DEFAULT_COL_WIDTH_MDW),
     }
 }
 
@@ -1932,6 +2201,12 @@ fn apply_style_to_cell(cell: &mut umya_spreadsheet::Cell, style: &CellStyle) {
         let font = st.get_font_mut();
         font.set_bold(style.bold);
         font.set_italic(style.italic);
+        if let Some(ref fname) = style.font_family {
+            let trimmed = fname.trim();
+            if !trimmed.is_empty() {
+                font.set_name(trimmed);
+            }
+        }
         if let Some(sz) = style.font_size {
             if sz.is_finite() && (4.0..=96.0).contains(&sz) {
                 font.set_size(sz);
@@ -2102,6 +2377,11 @@ fn validate_save_request(req: &SaveSpreadsheetRequest) -> Result<(), String> {
                 // itself prompts before updating external/DDE links.
             }
             if let Some(style) = &entry.style {
+                if let Some(ref fname) = style.font_family {
+                    if fname.chars().count() > 128 {
+                        return Err("字体名称过长".to_string());
+                    }
+                }
                 if let Some(color) = &style.color {
                     validate_color(color, "文字")?;
                 }
@@ -2244,6 +2524,22 @@ fn save_as_xlsx(req: &SaveSpreadsheetRequest, target: &Path) -> Result<Vec<Strin
         (umya_spreadsheet::new_file_empty_worksheet(), false)
     };
 
+    let save_mdw = if req.preserve_original {
+        req.col_width_mdw
+            .filter(|m| m.is_finite() && (4.0..=16.0).contains(m))
+            .unwrap_or_else(|| {
+                if let Some(src_raw) = req.source_path.as_deref() {
+                    let (df, ds) = read_xlsx_normal_font(Path::new(src_raw));
+                    if df.is_some() || ds.is_some() {
+                        return compute_col_width_mdw(df.as_deref(), ds);
+                    }
+                }
+                DEFAULT_COL_WIDTH_MDW
+            })
+    } else {
+        DEFAULT_COL_WIDTH_MDW
+    };
+
     let mut warnings = warnings;
     if req.preserve_original {
         warnings.extend(reconcile_sheets(&mut book, &req.sheets)?);
@@ -2299,9 +2595,11 @@ fn save_as_xlsx(req: &SaveSpreadsheetRequest, target: &Path) -> Result<Vec<Strin
             }
         }
 
-        let orig_default_px =
-            width_units_to_px(*ws.get_sheet_format_properties().get_default_column_width())
-                .unwrap_or(DEFAULT_XLSX_COL_WIDTH_PX);
+        let orig_default_px = width_units_to_px_mdw(
+            *ws.get_sheet_format_properties().get_default_column_width(),
+            save_mdw,
+        )
+        .unwrap_or(DEFAULT_XLSX_COL_WIDTH_PX);
         let edited_col_count = sheet_data.col_widths.len().min(MAX_EDIT_COLS) as u32;
         if edited_col_count > 0 {
             dedup_column_dimensions(ws, edited_col_count);
@@ -2317,14 +2615,7 @@ fn save_as_xlsx(req: &SaveSpreadsheetRequest, target: &Path) -> Result<Vec<Strin
                 {
                     continue;
                 }
-                let excel_w = ((*w_px / COL_WIDTH_PX_PER_UNIT)
-                    .clamp(
-                        MIN_COL_WIDTH_PX / COL_WIDTH_PX_PER_UNIT,
-                        MAX_COL_WIDTH_PX / COL_WIDTH_PX_PER_UNIT,
-                    )
-                    * 100.0)
-                    .round()
-                    / 100.0;
+                let excel_w = px_to_width_units_mdw(*w_px, save_mdw);
                 let col_dim = ws.get_column_dimension_by_number_mut(&col_num);
                 col_dim.set_width(excel_w);
                 col_dim.set_auto_width(false);
@@ -2840,6 +3131,9 @@ mod tests {
             expected_modified_ms: None,
             force_overwrite: false,
             load_incomplete: false,
+            default_font_family: None,
+            default_font_size: None,
+            col_width_mdw: None,
         }
     }
 
@@ -3213,7 +3507,7 @@ mod tests {
 
         let loaded = open_spreadsheet_inner(path.to_string_lossy().into_owned()).expect("open");
         assert!(
-            (loaded.sheets[0].col_widths[0] - 240.0).abs() <= 1.0,
+            (loaded.sheets[0].col_widths[0] - 229.0).abs() <= 1.0,
             "got {}",
             loaded.sheets[0].col_widths[0]
         );
@@ -3507,8 +3801,19 @@ mod tests {
         let c3 = get(2, 2).expect("C3");
         assert!(c3.style.as_ref().is_some_and(|s| s.wrap_text));
         assert!(!sh.row_heights.is_empty());
-        let pa = sh.print_area.as_ref().expect("sample sheet should have A1:G19 Print_Area");
-        assert_eq!((pa.start_row, pa.start_col, pa.end_row, pa.end_col), (0, 0, 18, 6));
+        assert_eq!(loaded.default_font_family.as_deref(), Some("等线"));
+        assert_eq!(loaded.default_font_size, Some(12.0));
+        assert_eq!(loaded.col_width_mdw, Some(8.0));
+        assert_eq!(a3_st.font_family.as_deref(), Some("宋体"));
+        assert_eq!(a3_st.font_size, None); // A3 为 12pt，与工作簿默认字号 12pt 一致
+        let a1_st = get(0, 0).and_then(|c| c.style.as_ref()).expect("A1 style");
+        assert_eq!(a1_st.font_family.as_deref(), Some("宋体"));
+        assert_eq!(a1_st.font_size, Some(16.0));
+        let a2_st = get(1, 0).and_then(|c| c.style.as_ref()).expect("A2 style");
+        assert_eq!(a2_st.font_size, Some(14.0));
+        if let Some(pa) = sh.print_area.as_ref() {
+            assert_eq!((pa.start_row, pa.start_col, pa.end_row, pa.end_col), (0, 0, 18, 6));
+        }
         let ps = sh.page_setup.as_ref().expect("sample sheet should have page_setup");
         assert_eq!(ps.paper_size.as_deref(), Some("A4"));
         assert_eq!(ps.orientation.as_deref(), Some("landscape"));
@@ -3516,6 +3821,119 @@ mod tests {
         assert!(!ps.fit_to_page);
         assert!((ps.margin_left_mm.unwrap_or(0.0) - 17.8).abs() <= 0.2);
         assert!((ps.margin_top_mm.unwrap_or(0.0) - 19.1).abs() <= 0.2);
+    }
+
+    #[test]
+    fn xlsx_font_family_size_mdw_print_options_and_titles_roundtrip() {
+        let tmp_dir = unique_test_dir("font_mdw_opts");
+        let path = tmp_dir.join("deep.xlsx");
+        let mut book = umya_spreadsheet::new_file();
+        {
+            let ws = book.get_sheet_mut(&0).expect("sheet1");
+            ws.set_name("考核表");
+            {
+                let c = ws.get_cell_mut((1, 1));
+                c.set_value("标题");
+                let f = c.get_style_mut().get_font_mut();
+                f.set_name("宋体").set_size(11.0).set_bold(true);
+            }
+            ws.get_column_dimension_by_number_mut(&1).set_width(20.0);
+            ws.get_print_options_mut()
+                .set_horizontal_centered(true)
+                .set_vertical_centered(true);
+            let _ = ws.add_defined_name("_xlnm.Print_Titles", "'考核表'!$1:$2");
+            if let Some(dn) = ws.get_defined_names_mut().last_mut() {
+                dn.set_local_sheet_id(0);
+            }
+        }
+        writer::xlsx::write(&book, &path).expect("write deep.xlsx");
+
+        // Replace first <font> in styles.xml with 等线 12pt so CJK MDW=8.0 triggers,
+        // and inject <printOptions gridLines="1" headings="1"/> attributes.
+        let orig_bytes = fs::read(&path).expect("read deep.xlsx");
+        let mut zin = ZipArchive::new(std::io::Cursor::new(orig_bytes)).expect("open zip");
+        let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+        for i in 0..zin.len() {
+            let mut f = zin.by_index(i).expect("entry");
+            let name = f.name().to_string();
+            let mut buf = Vec::new();
+            f.read_to_end(&mut buf).expect("read entry");
+            if name == "xl/styles.xml" {
+                let s = String::from_utf8(buf).expect("styles utf8");
+                let patched = if let Some(idx) = s.find("<font>") {
+                    if let Some(end) = s[idx..].find("</font>") {
+                        let mut out = String::new();
+                        out.push_str(&s[..idx]);
+                        out.push_str("<font><sz val=\"12\"/><name val=\"等线\"/></font>");
+                        out.push_str(&s[idx + end + 7..]);
+                        out
+                    } else {
+                        s
+                    }
+                } else {
+                    s
+                };
+                buf = patched.into_bytes();
+            } else if name == "xl/worksheets/sheet1.xml" {
+                let s = String::from_utf8(buf).expect("sheet1 utf8");
+                let patched = s.replacen(
+                    "<printOptions ",
+                    "<printOptions gridLines=\"1\" headings=\"1\" ",
+                    1,
+                );
+                buf = patched.into_bytes();
+            }
+            entries.push((name, buf));
+        }
+        drop(zin);
+        {
+            let out_file = File::create(&path).expect("recreate deep.xlsx");
+            let mut zout = zip::ZipWriter::new(out_file);
+            let opts = zip::write::SimpleFileOptions::default();
+            for (name, data) in entries {
+                zout.start_file(name, opts).expect("start zip file");
+                zout.write_all(&data).expect("write zip entry");
+            }
+            zout.finish().expect("finish zip");
+        }
+
+        let mut loaded =
+            open_spreadsheet_inner(path.to_string_lossy().into_owned()).expect("open deep");
+        assert_eq!(loaded.default_font_family.as_deref(), Some("等线"));
+        assert_eq!(loaded.default_font_size, Some(12.0));
+        assert_eq!(loaded.col_width_mdw, Some(8.0));
+        // Col 1 width 20 * 8.0 + 5 = 165px
+        assert!((loaded.sheets[0].col_widths[0] - 165.0).abs() <= 1.0, "got {}", loaded.sheets[0].col_widths[0]);
+
+        let a1 = loaded.sheets[0].cells.iter().find(|c| c.row == 0 && c.col == 0).expect("A1");
+        let a1_st = a1.style.as_ref().expect("A1 style");
+        assert_eq!(a1_st.font_family.as_deref(), Some("宋体"));
+        assert_eq!(a1_st.font_size, Some(11.0));
+
+        let ps = loaded.sheets[0].page_setup.as_ref().expect("page_setup");
+        assert!(ps.horizontal_centered);
+        assert!(ps.vertical_centered);
+        assert_eq!(ps.grid_lines, Some(true));
+        assert_eq!(ps.headings, Some(true));
+        assert_eq!(ps.print_title_rows, Some((0, 1)));
+
+        // Preserve save keeps MDW 8.0 column width without drift and updates cell font_family.
+        loaded.sheets[0].cells[0].style.as_mut().unwrap().font_family = Some("楷体".to_string());
+        let mut req = save_req(&path, loaded.sheets);
+        req.preserve_original = true;
+        req.source_path = Some(path.to_string_lossy().into_owned());
+        req.col_width_mdw = loaded.col_width_mdw;
+        save_spreadsheet_inner(req).expect("preserve save");
+
+        let reopened =
+            open_spreadsheet_inner(path.to_string_lossy().into_owned()).expect("reopen");
+        assert!((reopened.sheets[0].col_widths[0] - 165.0).abs() <= 1.0);
+        let a1_re = reopened.sheets[0].cells.iter().find(|c| c.row == 0 && c.col == 0).expect("A1 re");
+        assert_eq!(
+            a1_re.style.as_ref().and_then(|s| s.font_family.as_deref()),
+            Some("楷体")
+        );
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]

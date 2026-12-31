@@ -67,6 +67,7 @@ pub fn run() {
         .manage(commands::updater::UpdaterState::default())
         .invoke_handler(tauri::generate_handler![
             get_launch_files,
+            commands::common::list_system_fonts,
             commands::excel::open_spreadsheet,
             commands::excel::save_spreadsheet,
             commands::excel::create_spreadsheet,

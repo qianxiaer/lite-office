@@ -36,6 +36,12 @@ import {
   type ExcelPrintCell,
   type ExcelPrintPreviewPayload,
 } from "../utils/printLayout";
+import {
+  EXCEL_FONT_SIZES,
+  canonicalFontFamily,
+  fontFamilyToCss,
+  useSystemFonts,
+} from "../utils/fonts";
 import ContextMenu, { type ContextMenuItem } from "./ContextMenu.vue";
 
 const props = withDefaults(
@@ -828,6 +834,19 @@ function entriesEqual(a: CellEntry | null, b: CellEntry | null): boolean {
   );
 }
 
+const { pinnedFonts, installedFonts } = useSystemFonts();
+
+const sheetDefaultFontFamily = computed(() => props.data.default_font_family || "等线");
+const sheetDefaultFontCss = computed(
+  () =>
+    fontFamilyToCss(sheetDefaultFontFamily.value) ||
+    '"等线", "DengXian", "Microsoft YaHei", sans-serif'
+);
+const sheetDefaultFontSizePt = computed(() => {
+  const s = props.data.default_font_size;
+  return typeof s === "number" && Number.isFinite(s) && s > 0 ? s : 11;
+});
+
 function isDefaultStyle(st: CellStyle): boolean {
   const b = st.borders;
   const hasBorders = Boolean(b && (b.top || b.right || b.bottom || b.left));
@@ -837,6 +856,7 @@ function isDefaultStyle(st: CellStyle): boolean {
     !st.align &&
     !st.v_align &&
     !st.wrap_text &&
+    !st.font_family &&
     st.font_size == null &&
     !st.color &&
     !st.bg_color &&
@@ -1072,6 +1092,75 @@ function getOrCreateCell(
     byCoord.set(key, cell);
   }
   return cell;
+}
+
+const activeFontFamily = computed(() => {
+  return currentStyle.value.font_family || sheetDefaultFontFamily.value;
+});
+
+const canonicalActiveFont = computed(() => canonicalFontFamily(activeFontFamily.value));
+
+const isUnlistedFont = computed(() => {
+  const key = canonicalActiveFont.value.toLowerCase();
+  if (!key) return false;
+  return (
+    !pinnedFonts.some((f) => f.family.toLowerCase() === key) &&
+    !installedFonts.value.some((f) => f.family.toLowerCase() === key)
+  );
+});
+
+const activeFontSize = computed(() => {
+  const sz = currentStyle.value.font_size;
+  return typeof sz === "number" && Number.isFinite(sz) && sz > 0
+    ? sz
+    : sheetDefaultFontSizePt.value;
+});
+
+function setFontFamily(rawFamily: string) {
+  const family = rawFamily.trim();
+  if (!family) return;
+  const isDefault =
+    canonicalFontFamily(family).toLowerCase() ===
+    canonicalFontFamily(sheetDefaultFontFamily.value).toLowerCase();
+  applySelectionMutation((_sheet, byCoord, rect) => {
+    for (let r = rect.r0; r <= rect.r1; r++) {
+      for (let c = rect.c0; c <= rect.c1; c++) {
+        if (isHiddenByMerge(r, c, true)) continue;
+        const cell = getOrCreateCell(byCoord, r, c);
+        const st = ensureStyleObj(cell.style);
+        st.font_family = isDefault ? undefined : family;
+        cell.style = st;
+      }
+    }
+  });
+}
+
+function setFontSize(pt: number) {
+  if (!Number.isFinite(pt)) return;
+  const clamped = Math.max(6, Math.min(72, Math.round(pt * 2) / 2));
+  const isDefault = Math.abs(clamped - sheetDefaultFontSizePt.value) < 0.01;
+  applySelectionMutation((_sheet, byCoord, rect) => {
+    for (let r = rect.r0; r <= rect.r1; r++) {
+      for (let c = rect.c0; c <= rect.c1; c++) {
+        if (isHiddenByMerge(r, c, true)) continue;
+        const cell = getOrCreateCell(byCoord, r, c);
+        const st = ensureStyleObj(cell.style);
+        st.font_size = isDefault ? undefined : clamped;
+        cell.style = st;
+      }
+    }
+  });
+}
+
+function stepFontSize(dir: 1 | -1) {
+  const cur = activeFontSize.value;
+  if (dir > 0) {
+    const next = EXCEL_FONT_SIZES.find((s) => s > cur + 0.01);
+    setFontSize(next ?? Math.min(72, cur + 2));
+  } else {
+    const prev = [...EXCEL_FONT_SIZES].reverse().find((s) => s < cur - 0.01);
+    setFontSize(prev ?? Math.max(6, cur - 2));
+  }
 }
 
 function toggleStyle(key: "bold" | "italic") {
@@ -2079,7 +2168,8 @@ function estimateRowAutoHeight(r: number): number {
     const text = getDisplayValue(r, c);
     if (!text) continue;
     const cell = getCell(r, c);
-    const fontPx = cell?.style?.font_size ?? 12.5;
+    const fontPt = cell?.style?.font_size ?? sheetDefaultFontSizePt.value;
+    const fontPx = (fontPt * 96) / 72;
     if (fontPx > maxFontPx) maxFontPx = fontPx;
     const span = getMergeSpan(r, c);
     let colW = 0;
@@ -3164,6 +3254,14 @@ function getPrintPreviewData(ignoreOverride?: boolean): ExcelPrintPreviewPayload
     }
     cells.push(rowCells);
   }
+  const ptRows = activeSheet.value.page_setup?.print_title_rows;
+  const repeatRowCount =
+    ptRows &&
+    ptRows[0] === slice.start_row &&
+    ptRows[1] <= slice.end_row &&
+    ptRows[1] - ptRows[0] + 1 < rows
+      ? ptRows[1] - ptRows[0] + 1
+      : 0;
   return {
     kind: "excel",
     sheetName: sheet.name,
@@ -3174,6 +3272,9 @@ function getPrintPreviewData(ignoreOverride?: boolean): ExcelPrintPreviewPayload
     startCol: range.start_col,
     hasPrintArea: Boolean(explicitPrintArea.value),
     printAreaLabel: explicitPrintArea.value ? formatRangeRef(explicitPrintArea.value) : null,
+    defaultFontFamily: props.data.default_font_family ?? "等线",
+    defaultFontSizePt: sheetDefaultFontSizePt.value,
+    repeatRowCount,
     truncatedPreview,
     colWidths,
     rowHeights,
@@ -3186,6 +3287,23 @@ function getSheetPageSetup(): SheetPageSetup | null {
 }
 
 defineExpose({ finishPendingEdit, getPrintInfo, getPrintPreviewData, getSheetPageSetup });
+
+const printRepeatRowIndices = computed(() => {
+  const ptRows = activeSheet.value.page_setup?.print_title_rows;
+  const rows = printSliceRowIndices.value;
+  if (!ptRows || rows.length === 0) return [];
+  const r0 = rows[0];
+  const rLast = rows[rows.length - 1];
+  if (ptRows[0] !== r0 || ptRows[1] > rLast) return [];
+  const count = ptRows[1] - ptRows[0] + 1;
+  if (count <= 0 || count >= rows.length) return [];
+  return rows.slice(0, count);
+});
+
+const printBodyRowIndices = computed(() => {
+  const rep = printRepeatRowIndices.value.length;
+  return rep > 0 ? printSliceRowIndices.value.slice(rep) : printSliceRowIndices.value;
+});
 
 const excelPrintScale = computed(() => {
   if (typeof props.resolvedPrintScale === "number" && Number.isFinite(props.resolvedPrintScale)) {
@@ -3210,9 +3328,12 @@ const excelPrintTableStyle = computed(() => {
   return {
     tableLayout: "fixed" as const,
     width: `${excelPrintTableWidthPx.value}px`,
-    fontSize: `${(10 * s).toFixed(2)}pt`,
-    "--print-pad-y": `${(2.5 * s).toFixed(2)}px`,
-    "--print-pad-x": `${(4.5 * s).toFixed(2)}px`,
+    fontFamily: sheetDefaultFontCss.value,
+    fontSize: `${(sheetDefaultFontSizePt.value * s).toFixed(2)}pt`,
+    "--print-pad-y": `${(1.5 * s).toFixed(2)}px`,
+    "--print-pad-x": `${(3.0 * s).toFixed(2)}px`,
+    marginLeft: props.printConfig.horizontalCentered ? "auto" : undefined,
+    marginRight: props.printConfig.horizontalCentered ? "auto" : undefined,
   };
 });
 
@@ -3306,13 +3427,14 @@ function cellInlineStyle(r: number, c: number, forPrint = false, printScale?: nu
   return {
     fontWeight: st?.bold ? "700" : undefined,
     fontStyle: st?.italic ? "italic" : undefined,
+    fontFamily: st?.font_family ? fontFamilyToCss(st.font_family) : undefined,
     textAlign: st?.align || undefined,
     verticalAlign: st?.v_align || "middle",
     whiteSpace: wrap ? ("pre-wrap" as const) : undefined,
     wordBreak: wrap ? ("break-word" as const) : undefined,
     fontSize: !forPrint
       ? st?.font_size
-        ? `${st.font_size}px`
+        ? `${st.font_size}pt`
         : undefined
       : typeof printScale === "number" && st?.font_size
         ? `${(st.font_size * printScale).toFixed(2)}pt`
@@ -3350,6 +3472,44 @@ function cellInlineStyle(r: number, c: number, forPrint = false, printScale?: nu
       </button>
       <button class="btn btn-icon" :disabled="redoStack.length === 0" @click="redo" title="重做 (Ctrl+Y)">
         <Redo2 :size="15" />
+      </button>
+      <div class="toolbar-divider"></div>
+      <select
+        class="excel-font-select"
+        :value="canonicalActiveFont"
+        title="字体"
+        aria-label="单元格字体"
+        @change="setFontFamily(($event.target as HTMLSelectElement).value)"
+      >
+        <option v-if="isUnlistedFont" :value="activeFontFamily">{{ activeFontFamily }}</option>
+        <optgroup label="常用办公字体">
+          <option v-for="f in pinnedFonts" :key="`p-${f.family}`" :value="f.family">
+            {{ f.label }}
+          </option>
+        </optgroup>
+        <optgroup v-if="installedFonts.length > 0" label="本机已安装字体">
+          <option v-for="f in installedFonts" :key="`sys-${f.family}`" :value="f.family">
+            {{ f.label }}
+          </option>
+        </optgroup>
+      </select>
+      <button class="btn btn-outline btn-xs font-step-btn" title="减小字号" @click="stepFontSize(-1)">
+        A-
+      </button>
+      <select
+        class="excel-size-select"
+        :value="activeFontSize"
+        title="字号 (pt)"
+        aria-label="单元格字号"
+        @change="setFontSize(Number(($event.target as HTMLSelectElement).value))"
+      >
+        <option v-if="!EXCEL_FONT_SIZES.includes(activeFontSize)" :value="activeFontSize">
+          {{ activeFontSize }}
+        </option>
+        <option v-for="sz in EXCEL_FONT_SIZES" :key="sz" :value="sz">{{ sz }}</option>
+      </select>
+      <button class="btn btn-outline btn-xs font-step-btn" title="增大字号" @click="stepFontSize(1)">
+        A+
       </button>
       <div class="toolbar-divider"></div>
       <button
@@ -3508,7 +3668,11 @@ function cellInlineStyle(r: number, c: number, forPrint = false, printScale?: nu
           ref="gridTableEl"
           class="excel-grid"
           :class="{ 'hide-gridlines': !showGridlines }"
-          :style="{ width: `${tableTotalWidth}px` }"
+          :style="{
+            width: `${tableTotalWidth}px`,
+            fontFamily: sheetDefaultFontCss,
+            fontSize: `${sheetDefaultFontSizePt}pt`,
+          }"
         >
         <colgroup>
           <col :style="{ width: `${ROW_HEADER_WIDTH}px` }" />
@@ -3587,6 +3751,13 @@ function cellInlineStyle(r: number, c: number, forPrint = false, printScale?: nu
                     v-model="editBuffer"
                     class="cell-inline-textarea"
                     rows="2"
+                    :style="{
+                      fontFamily: cellInlineStyle(r, c, false).fontFamily,
+                      fontSize: cellInlineStyle(r, c, false).fontSize,
+                      fontWeight: cellInlineStyle(r, c, false).fontWeight,
+                      fontStyle: cellInlineStyle(r, c, false).fontStyle,
+                      color: cellInlineStyle(r, c, false).color,
+                    }"
                     @keydown.enter="
                       (ev: KeyboardEvent) => {
                         if (ev.altKey) {
@@ -3609,6 +3780,13 @@ function cellInlineStyle(r: number, c: number, forPrint = false, printScale?: nu
                     :ref="setInlineInputRef"
                     v-model="editBuffer"
                     class="cell-inline-input"
+                    :style="{
+                      fontFamily: cellInlineStyle(r, c, false).fontFamily,
+                      fontSize: cellInlineStyle(r, c, false).fontSize,
+                      fontWeight: cellInlineStyle(r, c, false).fontWeight,
+                      fontStyle: cellInlineStyle(r, c, false).fontStyle,
+                      color: cellInlineStyle(r, c, false).color,
+                    }"
                     @keydown.enter.prevent="
                       finishEdit(true);
                       selectCell(Math.min(activeSheet.rows - 1, r + 1), c);
@@ -3803,14 +3981,27 @@ function cellInlineStyle(r: number, c: number, forPrint = false, printScale?: nu
             :style="{ width: `${(getColWidth(c) * excelPrintScale).toFixed(2)}px` }"
           />
         </colgroup>
-        <thead v-if="printConfig.showHeaders">
-          <tr>
+        <thead v-if="printConfig.showHeaders || printRepeatRowIndices.length > 0">
+          <tr v-if="printConfig.showHeaders">
             <th></th>
             <th v-for="c in printSliceColIndices" :key="c">{{ colLabel(c) }}</th>
           </tr>
+          <tr v-for="r in printRepeatRowIndices" :key="`rep-${r}`" :style="rowInlineStyle(r, excelPrintScale)">
+            <th v-if="printConfig.showHeaders">{{ r + 1 }}</th>
+            <template v-for="c in printSliceColIndices" :key="c">
+              <td
+                v-if="!getPrintSliceCell(r, c).hidden"
+                :rowspan="getPrintSliceCell(r, c).rowSpan"
+                :colspan="getPrintSliceCell(r, c).colSpan"
+                :style="cellInlineStyle(getPrintSliceCell(r, c).srcRow, getPrintSliceCell(r, c).srcCol, true, excelPrintScale)"
+              >
+                {{ getDisplayValue(getPrintSliceCell(r, c).srcRow, getPrintSliceCell(r, c).srcCol) }}
+              </td>
+            </template>
+          </tr>
         </thead>
         <tbody>
-          <tr v-for="r in printSliceRowIndices" :key="r" :style="rowInlineStyle(r, excelPrintScale)">
+          <tr v-for="r in printBodyRowIndices" :key="r" :style="rowInlineStyle(r, excelPrintScale)">
             <th v-if="printConfig.showHeaders">{{ r + 1 }}</th>
             <template v-for="c in printSliceColIndices" :key="c">
               <td
@@ -3937,6 +4128,33 @@ function cellInlineStyle(r: number, c: number, forPrint = false, printScale?: nu
   height: 26px;
   padding: 0 7px;
   font-size: 11.5px;
+}
+
+.excel-font-select {
+  height: 26px;
+  max-width: 124px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.excel-size-select {
+  height: 26px;
+  width: 54px;
+  padding: 0 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.font-step-btn {
+  padding: 0 5px;
+  font-weight: 600;
 }
 
 .color-picker {

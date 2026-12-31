@@ -41,6 +41,8 @@ pub struct CellStyle {
     #[serde(default)]
     pub wrap_text: bool,
     #[serde(default)]
+    pub font_family: Option<String>,
+    #[serde(default)]
     pub font_size: Option<f64>,
     #[serde(default)]
     pub color: Option<String>, // "#RRGGBB"
@@ -57,6 +59,7 @@ impl CellStyle {
             && self.align.is_none()
             && self.v_align.is_none()
             && !self.wrap_text
+            && self.font_family.is_none()
             && self.font_size.is_none()
             && self.color.is_none()
             && self.bg_color.is_none()
@@ -107,6 +110,16 @@ pub struct SheetPageSetup {
     pub margin_top_mm: Option<f64>,
     #[serde(default)]
     pub margin_bottom_mm: Option<f64>,
+    #[serde(default)]
+    pub horizontal_centered: bool,
+    #[serde(default)]
+    pub vertical_centered: bool,
+    #[serde(default)]
+    pub grid_lines: Option<bool>,
+    #[serde(default)]
+    pub headings: Option<bool>,
+    #[serde(default)]
+    pub print_title_rows: Option<(usize, usize)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -165,6 +178,12 @@ pub struct SpreadsheetData {
     /// a non-preserve save would lose it and needs confirmation.
     #[serde(default)]
     pub load_incomplete: bool,
+    #[serde(default)]
+    pub default_font_family: Option<String>,
+    #[serde(default)]
+    pub default_font_size: Option<f64>,
+    #[serde(default)]
+    pub col_width_mdw: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -189,6 +208,12 @@ pub struct SaveSpreadsheetRequest {
     pub force_overwrite: bool,
     #[serde(default)]
     pub load_incomplete: bool,
+    #[serde(default)]
+    pub default_font_family: Option<String>,
+    #[serde(default)]
+    pub default_font_size: Option<f64>,
+    #[serde(default)]
+    pub col_width_mdw: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -241,6 +266,10 @@ pub struct WordDocumentData {
 pub struct PatchBlockUpdate {
     pub id: usize,
     pub text: String,
+    #[serde(default)]
+    pub font_family: Option<String>,
+    #[serde(default)]
+    pub font_size: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -259,6 +288,10 @@ pub struct CreateDocxBlock {
     pub text: String,
     #[serde(default)]
     pub is_heading: bool,
+    #[serde(default)]
+    pub font_family: Option<String>,
+    #[serde(default)]
+    pub font_size: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -556,4 +589,11 @@ pub struct PptImageData {
     pub width: u32,
     pub height: u32,
     pub mime: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SystemFontItem {
+    pub label: String,
+    pub family: String,
+    pub css_family: String,
 }

@@ -17,8 +17,9 @@ import {
   ZoomIn,
   ZoomOut,
 } from "lucide-vue-next";
-import type { DocxBlock, WordDocumentData } from "../api/office";
+import type { DocxBlock, PatchBlockUpdate, WordDocumentData } from "../api/office";
 import type { PrintPreviewPayload } from "../utils/printLayout";
+import { WORD_FONT_SIZES, fontFamilyToCss, useSystemFonts } from "../utils/fonts";
 import ContextMenu, { type ContextMenuItem } from "./ContextMenu.vue";
 
 const props = defineProps<{
@@ -28,10 +29,13 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: "dirty", dirty: boolean): void;
   (e: "update-stats", stats: string): void;
-  (e: "apply-patch", updates: { id: number; text: string }[]): void;
+  (e: "apply-patch", updates: PatchBlockUpdate[]): void;
   (e: "notice", text: string): void;
   (e: "request-print"): void;
 }>();
+
+const { pinnedFonts, installedFonts } = useSystemFonts();
+const blockStyleOverrides = ref<Record<number, { font_family?: string; font_size?: number }>>({});
 
 const hasPreview = computed(() => Boolean(props.data.docx_base64));
 /** Existing docx / converted doc: safe in-place edit, with or without a
@@ -127,11 +131,18 @@ const stateError = computed<string | null>(() => {
 });
 
 const changedUpdates = computed(() => {
-  const list: { id: number; text: string }[] = [];
+  const list: PatchBlockUpdate[] = [];
   for (const b of draftBlocks.value) {
     const orig = originalMap.value.get(b.id);
-    if (orig !== undefined && orig !== b.text) {
-      list.push({ id: b.id, text: b.text });
+    const ov = blockStyleOverrides.value[b.id];
+    const hasFontChange = Boolean(ov?.font_family || ov?.font_size);
+    if (orig !== undefined && (orig !== b.text || hasFontChange)) {
+      list.push({
+        id: b.id,
+        text: b.text,
+        font_family: ov?.font_family || null,
+        font_size: ov?.font_size ?? null,
+      });
     }
   }
   return list;
@@ -140,6 +151,9 @@ const changedUpdates = computed(() => {
 function currentDirty(): boolean {
   if (isSafeEdit.value) return changedUpdates.value.length > 0;
   if (draftBlocks.value.length !== originalMap.value.size) return true;
+  if (Object.values(blockStyleOverrides.value).some((ov) => Boolean(ov.font_family || ov.font_size))) {
+    return true;
+  }
   return draftBlocks.value.some(
     (b) =>
       originalMap.value.get(b.id) !== b.text ||
@@ -216,6 +230,7 @@ function syncDraftFromProps() {
     map.set(b.id, b.text);
     styleMap.set(b.id, b.style_hint || "");
   }
+  blockStyleOverrides.value = {};
   originalMap.value = map;
   originalStyleMap.value = styleMap;
   emit("dirty", currentDirty());
@@ -654,12 +669,61 @@ function onBlockInput(b?: DocxBlock) {
   emit("dirty", currentDirty());
 }
 
+function setBlockFontOverride(
+  blockId: number,
+  patch: { font_family?: string | undefined; font_size?: number | undefined }
+) {
+  const cur = blockStyleOverrides.value[blockId] || {};
+  const next = { ...cur, ...patch };
+  if (!next.font_family && !next.font_size) {
+    const copy = { ...blockStyleOverrides.value };
+    delete copy[blockId];
+    blockStyleOverrides.value = copy;
+  } else {
+    blockStyleOverrides.value = { ...blockStyleOverrides.value, [blockId]: next };
+  }
+  const cssFont = next.font_family ? fontFamilyToCss(next.font_family) : undefined;
+  const cssSize = next.font_size ? `${next.font_size}pt` : undefined;
+  if (inlineEdit.value?.blockId === blockId) {
+    if (patch.font_family !== undefined || "font_family" in patch) {
+      inlineEdit.value.fontFamily = cssFont || "inherit";
+    }
+    if (patch.font_size !== undefined || "font_size" in patch) {
+      inlineEdit.value.fontSize = cssSize || "14px";
+    }
+  }
+  const domEl = blockDomMap.get(blockId);
+  if (domEl) {
+    domEl.style.fontFamily = cssFont || "";
+    domEl.style.fontSize = cssSize || "";
+    const b = draftBlocks.value.find((x) => x.id === blockId);
+    const orig = originalMap.value.get(blockId);
+    if (next.font_family || next.font_size || (b && orig !== undefined && b.text !== orig)) {
+      domEl.classList.add("docx-para-modified");
+    } else {
+      domEl.classList.remove("docx-para-modified");
+    }
+  }
+  emit("dirty", currentDirty());
+}
+
+function onInlineTextareaBlur(e: FocusEvent) {
+  const next = e.relatedTarget as HTMLElement | null;
+  if (next && next.closest(".inline-edit-overlay")) {
+    return;
+  }
+  commitInlineEdit();
+}
+
 function resetBlock(b: DocxBlock) {
   const orig = originalMap.value.get(b.id);
   if (orig !== undefined) {
     b.text = orig;
     if (inlineEdit.value?.blockId === b.id) {
       inlineEdit.value.beforeText = orig;
+    }
+    if (blockStyleOverrides.value[b.id]) {
+      setBlockFontOverride(b.id, { font_family: undefined, font_size: undefined });
     }
     onBlockInput(b);
   }
@@ -671,11 +735,16 @@ function resetAllBlocks() {
     return;
   }
   commitInlineEdit();
+  blockStyleOverrides.value = {};
   for (const b of draftBlocks.value) {
     const orig = originalMap.value.get(b.id);
+    const domEl = blockDomMap.get(b.id);
+    if (domEl) {
+      domEl.style.fontFamily = "";
+      domEl.style.fontSize = "";
+    }
     if (orig !== undefined && b.text !== orig) {
       b.text = orig;
-      const domEl = blockDomMap.get(b.id);
       if (domEl) {
         applyTextToDomParagraph(domEl, orig);
         domEl.classList.remove("docx-para-modified");
@@ -921,10 +990,15 @@ function getPendingUpdates() {
 }
 
 function getFreeformBlocks() {
-  return draftBlocks.value.map((b) => ({
-    text: b.text,
-    is_heading: isHeading(b),
-  }));
+  return draftBlocks.value.map((b) => {
+    const ov = blockStyleOverrides.value[b.id];
+    return {
+      text: b.text,
+      is_heading: isHeading(b),
+      font_family: ov?.font_family || null,
+      font_size: ov?.font_size ?? null,
+    };
+  });
 }
 
 async function switchToPreview() {
@@ -1457,6 +1531,49 @@ defineExpose({
             <div class="inline-edit-bar">
               <span class="inline-edit-label">{{ blockLabel(activeInlineBlock) }}</span>
               <div class="inline-edit-actions">
+                <select
+                  class="inline-font-select"
+                  :value="blockStyleOverrides[activeInlineBlock.id]?.font_family || ''"
+                  aria-label="段落字体"
+                  title="修改本段字体"
+                  @mousedown.stop
+                  @change="
+                    setBlockFontOverride(activeInlineBlock.id, {
+                      font_family: ($event.target as HTMLSelectElement).value || undefined,
+                    })
+                  "
+                >
+                  <option value="">原字体</option>
+                  <optgroup label="常用办公字体">
+                    <option v-for="f in pinnedFonts" :key="`wp-${f.family}`" :value="f.family">
+                      {{ f.label }}
+                    </option>
+                  </optgroup>
+                  <optgroup v-if="installedFonts.length > 0" label="本机已安装字体">
+                    <option v-for="f in installedFonts" :key="`ws-${f.family}`" :value="f.family">
+                      {{ f.label }}
+                    </option>
+                  </optgroup>
+                </select>
+                <select
+                  class="inline-size-select"
+                  :value="blockStyleOverrides[activeInlineBlock.id]?.font_size || ''"
+                  aria-label="段落字号"
+                  title="修改本段字号 (pt)"
+                  @mousedown.stop
+                  @change="
+                    setBlockFontOverride(activeInlineBlock.id, {
+                      font_size: ($event.target as HTMLSelectElement).value
+                        ? Number(($event.target as HTMLSelectElement).value)
+                        : undefined,
+                    })
+                  "
+                >
+                  <option value="">原字号</option>
+                  <option v-for="sz in WORD_FONT_SIZES" :key="`wsz-${sz}`" :value="sz">
+                    {{ sz }}pt
+                  </option>
+                </select>
                 <button
                   v-if="isBlockModified(activeInlineBlock)"
                   class="inline-bar-btn"
@@ -1497,7 +1614,7 @@ defineExpose({
               }"
               placeholder="（空段落）"
               @input="onInlineInput"
-              @blur="commitInlineEdit"
+              @blur="onInlineTextareaBlur"
               @keydown="onInlineKeydown"
             />
           </div>
@@ -1593,11 +1710,60 @@ defineExpose({
                 v-model="b.text"
                 class="paper-textarea"
                 :class="{ heading: isHeading(b) }"
+                :style="{
+                  fontFamily: blockStyleOverrides[b.id]?.font_family
+                    ? fontFamilyToCss(blockStyleOverrides[b.id].font_family)
+                    : undefined,
+                  fontSize: blockStyleOverrides[b.id]?.font_size
+                    ? `${blockStyleOverrides[b.id].font_size}pt`
+                    : undefined,
+                }"
                 :rows="Math.max(1, Math.ceil((b.text.length + 1) / (isHeading(b) ? 28 : 44)))"
                 :placeholder="isHeading(b) ? '输入标题...' : '输入正文内容...'"
                 @input="onBlockInput(b)"
               ></textarea>
               <div class="paper-block-tools no-print">
+                <select
+                  class="free-font-select"
+                  :value="blockStyleOverrides[b.id]?.font_family || ''"
+                  aria-label="段落字体"
+                  title="设置本段字体"
+                  @change="
+                    setBlockFontOverride(b.id, {
+                      font_family: ($event.target as HTMLSelectElement).value || undefined,
+                    })
+                  "
+                >
+                  <option value="">默认字体</option>
+                  <optgroup label="常用办公字体">
+                    <option v-for="f in pinnedFonts" :key="`fp-${f.family}`" :value="f.family">
+                      {{ f.label }}
+                    </option>
+                  </optgroup>
+                  <optgroup v-if="installedFonts.length > 0" label="本机已安装字体">
+                    <option v-for="f in installedFonts" :key="`fs-${f.family}`" :value="f.family">
+                      {{ f.label }}
+                    </option>
+                  </optgroup>
+                </select>
+                <select
+                  class="free-size-select"
+                  :value="blockStyleOverrides[b.id]?.font_size || ''"
+                  aria-label="段落字号"
+                  title="设置本段字号"
+                  @change="
+                    setBlockFontOverride(b.id, {
+                      font_size: ($event.target as HTMLSelectElement).value
+                        ? Number(($event.target as HTMLSelectElement).value)
+                        : undefined,
+                    })
+                  "
+                >
+                  <option value="">默认字号</option>
+                  <option v-for="sz in WORD_FONT_SIZES" :key="`fsz-${sz}`" :value="sz">
+                    {{ sz }}pt
+                  </option>
+                </select>
                 <button
                   class="mini-tool"
                   :title="isHeading(b) ? '转为正文' : '转为标题'"
@@ -2194,6 +2360,44 @@ defineExpose({
 
 .inline-bar-btn.primary:hover {
   background: var(--accent-primary-hover);
+}
+
+.inline-font-select,
+.inline-size-select {
+  height: 21px;
+  padding: 0 4px;
+  border-radius: 3px;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  background: rgba(15, 23, 42, 0.45);
+  color: #ffffff;
+  font-size: 11px;
+  outline: none;
+}
+
+.inline-font-select {
+  max-width: 108px;
+}
+
+.inline-font-select option,
+.inline-font-select optgroup,
+.inline-size-select option {
+  color: #0f172a;
+  background: #ffffff;
+}
+
+.free-font-select,
+.free-size-select {
+  height: 22px;
+  padding: 0 4px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.free-font-select {
+  max-width: 96px;
 }
 
 .inline-edit-textarea {

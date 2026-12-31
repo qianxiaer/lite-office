@@ -48,6 +48,11 @@ import {
   type PrintConfig,
 } from "../api/office";
 import { parsePageRange, type PptPrintPreviewPayload } from "../utils/printLayout";
+import {
+  PPT_FONT_SIZES,
+  canonicalFontFamily,
+  useSystemFonts,
+} from "../utils/fonts";
 import PptSlideRenderer, { type ResizeHandle } from "./PptSlideRenderer.vue";
 import PptSlideshowOverlay from "./PptSlideshowOverlay.vue";
 import ContextMenu, { type ContextMenuItem } from "./ContextMenu.vue";
@@ -73,17 +78,7 @@ interface HistorySnapshot {
   current: number;
 }
 
-const FONT_OPTIONS = [
-  { label: "微软雅黑", value: "Microsoft YaHei" },
-  { label: "宋体", value: "SimSun" },
-  { label: "黑体", value: "SimHei" },
-  { label: "楷体", value: "KaiTi" },
-  { label: "等线", value: "DengXian" },
-  { label: "Arial", value: "Arial" },
-  { label: "Consolas", value: "Consolas" },
-];
-
-const FONT_SIZE_OPTIONS = [12, 14, 16, 18, 20, 24, 28, 32, 36, 44, 54, 64];
+const { pinnedFonts: PPT_PINNED_FONTS, installedFonts: pptInstalledFonts } = useSystemFonts();
 
 const MAX_HISTORY = 50;
 
@@ -223,9 +218,18 @@ const selectedShape = computed<PptShape | null>(() => {
 });
 
 // Active style proxy derived from selected shape's first paragraph/run
-const activeFontFamily = computed(() => {
+const activeFontRaw = computed(() => {
   const run = selectedShape.value?.paragraphs[0]?.runs[0];
-  return run?.east_asian_font || run?.latin_font || "Microsoft YaHei";
+  return run?.east_asian_font || run?.latin_font || "微软雅黑";
+});
+const activeFontFamily = computed(() => canonicalFontFamily(activeFontRaw.value));
+const isUnlistedPptFont = computed(() => {
+  const k = activeFontFamily.value.toLowerCase();
+  if (!k) return false;
+  return (
+    !PPT_PINNED_FONTS.some((f) => f.family.toLowerCase() === k) &&
+    !pptInstalledFonts.value.some((f) => f.family.toLowerCase() === k)
+  );
 });
 const activeFontSize = computed(() => {
   const sz = selectedShape.value?.paragraphs[0]?.runs[0]?.font_size;
@@ -1954,9 +1958,17 @@ defineExpose({
           title="字体"
           @change="setShapeFont(($event.target as HTMLSelectElement).value)"
         >
-          <option v-for="f in FONT_OPTIONS" :key="f.value" :value="f.value">
-            {{ f.label }}
-          </option>
+          <option v-if="isUnlistedPptFont" :value="activeFontRaw">{{ activeFontRaw }}</option>
+          <optgroup label="常用办公字体">
+            <option v-for="f in PPT_PINNED_FONTS" :key="`p-${f.family}`" :value="f.family">
+              {{ f.label }}
+            </option>
+          </optgroup>
+          <optgroup v-if="pptInstalledFonts.length > 0" label="本机已安装字体">
+            <option v-for="f in pptInstalledFonts" :key="`sys-${f.family}`" :value="f.family">
+              {{ f.label }}
+            </option>
+          </optgroup>
         </select>
 
         <button class="btn btn-icon btn-xs" title="减小字号" @click="setShapeFontSize(activeFontSize - 2)">
@@ -1968,10 +1980,10 @@ defineExpose({
           title="字号 (pt)"
           @change="setShapeFontSize(Number(($event.target as HTMLSelectElement).value))"
         >
-          <option v-if="!FONT_SIZE_OPTIONS.includes(activeFontSize)" :value="activeFontSize">
+          <option v-if="!PPT_FONT_SIZES.includes(activeFontSize)" :value="activeFontSize">
             {{ activeFontSize }}
           </option>
-          <option v-for="sz in FONT_SIZE_OPTIONS" :key="sz" :value="sz">{{ sz }}</option>
+          <option v-for="sz in PPT_FONT_SIZES" :key="sz" :value="sz">{{ sz }}</option>
         </select>
         <button class="btn btn-icon btn-xs" title="增大字号" @click="setShapeFontSize(activeFontSize + 2)">
           <Plus :size="12" />

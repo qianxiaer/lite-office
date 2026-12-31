@@ -2,12 +2,15 @@
 //! atomic file replacement, subprocess timeouts and text sanitising.
 //! Everything here is pure std so it can be unit-tested on any platform.
 
+use crate::models::SystemFontItem;
+use serde::Deserialize;
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Hard caps so a hostile / corrupt file cannot exhaust memory.
@@ -676,6 +679,110 @@ where
         .map_err(|e| format!("后台任务执行失败: {}", e))?
 }
 
+static SYSTEM_FONTS_CACHE: OnceLock<Vec<SystemFontItem>> = OnceLock::new();
+
+#[derive(Debug, Deserialize)]
+struct PsFontRow {
+    label: String,
+    family: String,
+}
+
+fn fallback_system_fonts() -> Vec<SystemFontItem> {
+    [
+        ("宋体", "宋体", r#""宋体", "SimSun", serif"#),
+        ("等线", "等线", r#""等线", "DengXian", "Microsoft YaHei", sans-serif"#),
+        ("微软雅黑", "微软雅黑", r#""微软雅黑", "Microsoft YaHei", sans-serif"#),
+        ("黑体", "黑体", r#""黑体", "SimHei", sans-serif"#),
+        ("楷体", "楷体", r#""楷体", "KaiTi", serif"#),
+        ("仿宋", "仿宋", r#""仿宋", "FangSong", "SimSun", serif"#),
+        ("Calibri", "Calibri", r#""Calibri", "Segoe UI", sans-serif"#),
+        ("Arial", "Arial", r#""Arial", sans-serif"#),
+        ("Times New Roman", "Times New Roman", r#""Times New Roman", "SimSun", serif"#),
+        ("Consolas", "Consolas", r#""Consolas", monospace"#),
+        ("Georgia", "Georgia", r#""Georgia", serif"#),
+    ]
+    .iter()
+    .map(|&(label, family, css)| SystemFontItem {
+        label: label.to_string(),
+        family: family.to_string(),
+        css_family: css.to_string(),
+    })
+    .collect()
+}
+
+fn build_css_family(label: &str, english: &str) -> String {
+    let l = label.replace('"', "");
+    let e = english.replace('"', "");
+    let is_serif = l.contains('宋') || l.contains('楷') || e.eq_ignore_ascii_case("Times New Roman") || e.eq_ignore_ascii_case("Georgia");
+    let fb = if is_serif { "serif" } else { "sans-serif" };
+    if l.eq_ignore_ascii_case(&e) || e.is_empty() {
+        format!("\"{}\", {}", l, fb)
+    } else {
+        format!("\"{}\", \"{}\", {}", l, e, fb)
+    }
+}
+
+pub fn list_system_fonts_inner() -> Vec<SystemFontItem> {
+    SYSTEM_FONTS_CACHE
+        .get_or_init(|| {
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                let script = concat!(
+                    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ",
+                    "$ErrorActionPreference = 'Stop'; ",
+                    "Add-Type -AssemblyName System.Drawing; ",
+                    "$fc = New-Object System.Drawing.Text.InstalledFontCollection; ",
+                    "$list = foreach ($f in $fc.Families) { ",
+                    "$en = $f.Name; $zh = $f.GetName(2052); ",
+                    "if ([string]::IsNullOrWhiteSpace($zh)) { $zh = $en }; ",
+                    "[PSCustomObject]@{ label = $zh; family = $en } ",
+                    "}; ",
+                    "@($list) | Sort-Object label -Unique | ConvertTo-Json -Compress"
+                );
+                let mut cmd = Command::new(powershell_path());
+                cmd.args(["-NoProfile", "-NonInteractive", "-Command", script])
+                    .creation_flags(CREATE_NO_WINDOW);
+                if let Ok(out) = run_with_timeout(cmd, Duration::from_secs(10)) {
+                    if out.success {
+                        let txt = String::from_utf8_lossy(&out.stdout)
+                            .trim_start_matches('\u{feff}')
+                            .trim()
+                            .to_string();
+                        if let Ok(rows) = serde_json::from_str::<Vec<PsFontRow>>(&txt) {
+                            let mut seen = HashSet::new();
+                            let mut items = Vec::with_capacity(rows.len());
+                            for r in rows {
+                                let label = r.label.trim().to_string();
+                                if label.is_empty() || !seen.insert(label.to_ascii_lowercase()) {
+                                    continue;
+                                }
+                                let en = r.family.trim().to_string();
+                                let css = build_css_family(&label, &en);
+                                items.push(SystemFontItem {
+                                    label: label.clone(),
+                                    family: label,
+                                    css_family: css,
+                                });
+                            }
+                            if !items.is_empty() {
+                                return items;
+                            }
+                        }
+                    }
+                }
+            }
+            fallback_system_fonts()
+        })
+        .clone()
+}
+
+#[tauri::command]
+pub async fn list_system_fonts() -> Result<Vec<SystemFontItem>, String> {
+    run_blocking(|| Ok(list_system_fonts_inner())).await
+}
+
 /// Unique temp dir for tests (parallel-safe, unlike fixed names).
 #[cfg(test)]
 pub fn unique_test_dir(tag: &str) -> PathBuf {
@@ -796,5 +903,12 @@ mod tests {
     fn read_limited_errors_instead_of_truncating() {
         assert!(read_limited(&b"12345"[..], 4, "测试").is_err());
         assert_eq!(read_limited(&b"1234"[..], 4, "测试").unwrap().len(), 4);
+    }
+
+    #[test]
+    fn list_system_fonts_returns_valid_entries() {
+        let fonts = list_system_fonts_inner();
+        assert!(!fonts.is_empty());
+        assert!(fonts.iter().all(|f| !f.family.is_empty() && !f.css_family.is_empty()));
     }
 }

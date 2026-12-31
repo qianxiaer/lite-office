@@ -5,7 +5,7 @@ use crate::commands::common::{
     validate_zip_package, TempFileGuard, MAX_BLOCKS, MAX_BLOCK_TEXT_CHARS, MAX_FILE_BYTES,
     MAX_XML_BYTES, MAX_ZIP_ENTRY_BYTES,
 };
-use crate::models::{CreateDocxRequest, DocxBlock, PatchDocxRequest, WordDocumentData};
+use crate::models::{CreateDocxBlock, CreateDocxRequest, DocxBlock, PatchDocxRequest, WordDocumentData};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
@@ -546,10 +546,17 @@ fn parse_blocks_from_document_xml_with_styles(
     Ok(ParsedBlocks { blocks, warnings })
 }
 
+#[derive(Clone, Debug)]
+struct PatchTextData {
+    text: String,
+    font_family: Option<String>,
+    font_size: Option<f64>,
+}
+
 struct PatchParaFrame {
     #[allow(dead_code)] // paragraph id, kept for debugging
     id: usize,
-    new_text: Option<String>,
+    patch: Option<PatchTextData>,
     written: bool,
     first_text_rpr: Option<Vec<Event<'static>>>,
 }
@@ -565,21 +572,110 @@ struct RunCapture {
     media_depth: usize,
 }
 
+fn write_rpr_with_overrides(
+    writer: &mut Writer<Cursor<Vec<u8>>>,
+    rpr: &Option<Vec<Event<'static>>>,
+    font_family: Option<&str>,
+    font_size: Option<f64>,
+) -> Result<(), String> {
+    if font_family.is_none() && font_size.is_none() {
+        if let Some(evs) = rpr {
+            for ev in evs {
+                writer.write_event(ev.clone()).map_err(|e| e.to_string())?;
+            }
+        }
+        return Ok(());
+    }
+
+    writer
+        .write_event(Event::Start(BytesStart::new("w:rPr")))
+        .map_err(|e| e.to_string())?;
+
+    if let Some(evs) = rpr {
+        if evs.len() >= 2 {
+            let mut skip_depth = 0usize;
+            for ev in &evs[1..evs.len() - 1] {
+                let local = match ev {
+                    Event::Start(e) | Event::Empty(e) => Some(e.name().local_name().as_ref().to_vec()),
+                    Event::End(e) => Some(e.name().local_name().as_ref().to_vec()),
+                    _ => None,
+                };
+                let should_strip = matches!(
+                    local.as_deref(),
+                    Some(b"rFonts") if font_family.is_some()
+                ) || matches!(
+                    local.as_deref(),
+                    Some(b"sz" | b"szCs") if font_size.is_some()
+                );
+                match ev {
+                    Event::Start(_) => {
+                        if skip_depth > 0 {
+                            skip_depth += 1;
+                            continue;
+                        }
+                        if should_strip {
+                            skip_depth = 1;
+                            continue;
+                        }
+                    }
+                    Event::Empty(_) => {
+                        if skip_depth > 0 || should_strip {
+                            continue;
+                        }
+                    }
+                    Event::End(_) => {
+                        if skip_depth > 0 {
+                            skip_depth -= 1;
+                            continue;
+                        }
+                    }
+                    _ if skip_depth > 0 => continue,
+                    _ => {}
+                }
+                writer.write_event(ev.clone()).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+
+    if let Some(fname) = font_family {
+        let mut rf = BytesStart::new("w:rFonts");
+        rf.push_attribute(("w:ascii", fname));
+        rf.push_attribute(("w:eastAsia", fname));
+        rf.push_attribute(("w:hAnsi", fname));
+        writer.write_event(Event::Empty(rf)).map_err(|e| e.to_string())?;
+    }
+    if let Some(pt) = font_size {
+        let half_pt = ((pt * 2.0).round() as u32).clamp(12, 192).to_string();
+        let mut sz = BytesStart::new("w:sz");
+        sz.push_attribute(("w:val", half_pt.as_str()));
+        writer.write_event(Event::Empty(sz)).map_err(|e| e.to_string())?;
+        let mut sz_cs = BytesStart::new("w:szCs");
+        sz_cs.push_attribute(("w:val", half_pt.as_str()));
+        writer.write_event(Event::Empty(sz_cs)).map_err(|e| e.to_string())?;
+    }
+
+    writer
+        .write_event(Event::End(BytesEnd::new("w:rPr")))
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 fn write_new_text_run(
     writer: &mut Writer<Cursor<Vec<u8>>>,
-    new_text: &str,
+    patch: &PatchTextData,
     rpr: &Option<Vec<Event<'static>>>,
 ) -> Result<(), String> {
     writer
         .write_event(Event::Start(BytesStart::new("w:r")))
         .map_err(|e| e.to_string())?;
-    if let Some(evs) = rpr {
-        for ev in evs {
-            writer.write_event(ev.clone()).map_err(|e| e.to_string())?;
-        }
-    }
+    write_rpr_with_overrides(
+        writer,
+        rpr,
+        patch.font_family.as_deref(),
+        patch.font_size,
+    )?;
     let mut first = true;
-    for line in new_text.split('\n') {
+    for line in patch.text.split('\n') {
         if !first {
             writer
                 .write_event(Event::Empty(BytesStart::new("w:br")))
@@ -688,7 +784,7 @@ fn replay_run(
 /// text nodes stripped.
 fn patch_document_xml_bytes(
     xml_bytes: &[u8],
-    updates: &HashMap<usize, String>,
+    updates: &HashMap<usize, PatchTextData>,
 ) -> Result<Vec<u8>, String> {
     let mut reader = Reader::from_reader(xml_bytes);
     reader.config_mut().trim_text(false);
@@ -748,14 +844,14 @@ fn patch_document_xml_bytes(
                     }
                     para_stack.push(PatchParaFrame {
                         id: next_id,
-                        new_text: updates.get(&next_id).cloned(),
+                        patch: updates.get(&next_id).cloned(),
                         written: false,
                         first_text_rpr: None,
                     });
                     next_id += 1;
                     writer.write_event(Event::Start(e)).map_err(|e| e.to_string())?;
                 } else if is_word_elem(&e.name(), b"r")
-                    && para_stack.last().map(|f| f.new_text.is_some()).unwrap_or(false)
+                    && para_stack.last().map(|f| f.patch.is_some()).unwrap_or(false)
                 {
                     capture = Some(RunCapture {
                         depth: 1,
@@ -790,11 +886,11 @@ fn patch_document_xml_bytes(
                     // Empty paragraph: if it was edited, expand it.
                     let id = next_id;
                     next_id += 1;
-                    if let Some(new_text) = updates.get(&id) {
+                    if let Some(patch) = updates.get(&id) {
                         writer
                             .write_event(Event::Start(BytesStart::new("w:p")))
                             .map_err(|e| e.to_string())?;
-                        write_new_text_run(&mut writer, new_text, &None)?;
+                        write_new_text_run(&mut writer, patch, &None)?;
                         writer
                             .write_event(Event::End(BytesEnd::new("w:p")))
                             .map_err(|e| e.to_string())?;
@@ -851,10 +947,11 @@ fn patch_document_xml_bytes(
                             replay_run(&mut writer, cap, true)?;
                         } else if cap.has_text {
                             if !frame.written {
-                                let new_text = frame.new_text.clone().unwrap_or_default();
-                                let rpr = frame.first_text_rpr.clone();
-                                write_new_text_run(&mut writer, &new_text, &rpr)?;
-                                frame.written = true;
+                                if let Some(patch) = frame.patch.clone() {
+                                    let rpr = frame.first_text_rpr.clone();
+                                    write_new_text_run(&mut writer, &patch, &rpr)?;
+                                    frame.written = true;
+                                }
                             }
                             // Drop remaining old text runs.
                         } else {
@@ -865,11 +962,11 @@ fn patch_document_xml_bytes(
                     }
                 } else if is_word_elem(&e.name(), b"p") {
                     if let Some(frame) = para_stack.pop() {
-                        if let Some(new_text) = &frame.new_text {
+                        if let Some(patch) = &frame.patch {
                             if !frame.written {
                                 write_new_text_run(
                                     &mut writer,
-                                    new_text,
+                                    patch,
                                     &frame.first_text_rpr,
                                 )?;
                             }
@@ -1669,7 +1766,7 @@ let source_xml = read_document_xml(&src_path)?;
 let source_blocks = parse_blocks_from_document_xml(&source_xml)?.blocks;
 let valid_ids: HashSet<usize> = source_blocks.iter().map(|b| b.id).collect();
 
-let mut update_map: HashMap<usize, String> = HashMap::new();
+let mut update_map: HashMap<usize, PatchTextData> = HashMap::new();
 let mut removed_controls = 0usize;
 for update in &req.updates {
 if!valid_ids.contains(&update.id) {
@@ -1682,9 +1779,38 @@ source_blocks.len()
 if update.text.chars().count() > MAX_BLOCK_TEXT_CHARS {
 return Err(format!("段落 {} 文本过长", update.id + 1));
 }
+let font_family = match &update.font_family {
+    Some(f) => {
+        let trimmed = f.trim();
+        if trimmed.chars().count() > 128 {
+            return Err("字体名称过长".to_string());
+        }
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(sanitize_xml_text(trimmed).0)
+        }
+    }
+    None => None,
+};
+let font_size = match update.font_size {
+    Some(sz) if sz.is_finite() && (6.0..=96.0).contains(&sz) => Some(sz),
+    Some(_) => return Err("字号范围应在 6-96pt 之间".to_string()),
+    None => None,
+};
 let (clean, removed) = sanitize_xml_text(&normalize_newlines(&update.text));
 removed_controls += removed;
-if update_map.insert(update.id, clean).is_some() {
+if update_map
+    .insert(
+        update.id,
+        PatchTextData {
+            text: clean,
+            font_family,
+            font_size,
+        },
+    )
+    .is_some()
+{
 return Err(format!("段落编号 {} 重复提交", update.id));
 }
 }
@@ -1785,7 +1911,7 @@ let patched_map: HashMap<usize, &str> = patched_blocks
 .collect();
 for (id, expected) in &update_map {
 match patched_map.get(id) {
-Some(actual) if *actual == expected.as_str() => {}
+Some(actual) if *actual == expected.text.as_str() => {}
 _ => {
 return Err(format!(
 "保存前校验发现段落 {} 修改未正确写入，已中止保存（未改动原文件）",
@@ -1828,7 +1954,7 @@ clean
 fn build_minimal_docx(
 target_path: &Path,
 title: Option<&str>,
-blocks: &[(String, bool)],
+blocks: &[CreateDocxBlock],
 ) -> Result<Vec<String>, String> {
 let (mut tmp_guard, tmp_file) = TempFileGuard::create_next_to(target_path, "docx")?;
 let mut zip = ZipWriter::new(tmp_file);
@@ -1890,14 +2016,41 @@ xml_escape(t)
 ));
 }
 }
-for (text, is_heading) in blocks {
-let style_xml = if *is_heading {
+for block in blocks {
+let style_xml = if block.is_heading {
 r#"<w:pPr><w:pStyle w:val="Heading1"/></w:pPr>"#
 } else {
 ""
 };
+let mut rpr_xml = String::new();
+let clean_ff = block
+    .font_family
+    .as_deref()
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .map(xml_escape);
+let valid_sz = block
+    .font_size
+    .filter(|sz| sz.is_finite() && (6.0..=96.0).contains(sz));
+if clean_ff.is_some() || valid_sz.is_some() {
+    rpr_xml.push_str("<w:rPr>");
+    if let Some(ref ff) = clean_ff {
+        rpr_xml.push_str(&format!(
+            r#"<w:rFonts w:ascii="{0}" w:eastAsia="{0}" w:hAnsi="{0}"/>"#,
+            ff
+        ));
+    }
+    if let Some(sz) = valid_sz {
+        let half_pt = ((sz * 2.0).round() as u32).clamp(12, 192);
+        rpr_xml.push_str(&format!(
+            r#"<w:sz w:val="{0}"/><w:szCs w:val="{0}"/>"#,
+            half_pt
+        ));
+    }
+    rpr_xml.push_str("</w:rPr>");
+}
 let mut runs = String::new();
-for (i, line) in text.split('\n').enumerate() {
+for (i, line) in block.text.split('\n').enumerate() {
 if i > 0 {
 runs.push_str("<w:br/>");
 }
@@ -1913,7 +2066,7 @@ xml_escape(segment)
 }
 }
 }
-body.push_str(&format!("<w:p>{}<w:r>{}</w:r></w:p>", style_xml, runs));
+body.push_str(&format!("<w:p>{}<w:r>{}{}</w:r></w:p>", style_xml, rpr_xml, runs));
 }
 if body.is_empty() {
 body.push_str(r#"<w:p><w:r><w:t></w:t></w:r></w:p>"#);
@@ -1968,13 +2121,14 @@ for block in &req.blocks {
 if block.text.chars().count() > MAX_BLOCK_TEXT_CHARS {
 return Err("段落文本过长".to_string());
 }
+if block.font_family.as_deref().map(|s| s.chars().count() > 128).unwrap_or(false) {
+return Err("字体名称过长".to_string());
 }
-let pairs: Vec<(String, bool)> = req
-.blocks
-.into_iter()
-.map(|b| (b.text, b.is_heading))
-.collect();
-let warnings = build_minimal_docx(&target, req.title.as_deref(), &pairs)?;
+if block.font_size.is_some_and(|sz| !sz.is_finite() || !(6.0..=96.0).contains(&sz)) {
+return Err("字号范围应在 6-96pt 之间".to_string());
+}
+}
+let warnings = build_minimal_docx(&target, req.title.as_deref(), &req.blocks)?;
 load_docx_as_word_data(
 &target,
 &target,
@@ -2015,7 +2169,14 @@ let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 </w:document>"#;
 
 let mut map = HashMap::new();
-map.insert(0usize, "新通知标题".to_string());
+map.insert(
+    0usize,
+    PatchTextData {
+        text: "新通知标题".to_string(),
+        font_family: None,
+        font_size: None,
+    },
+);
 let patched = patch_document_xml_bytes(xml.as_bytes(), &map).expect("patch xml");
 let out = String::from_utf8(patched).expect("utf8");
 
@@ -2044,7 +2205,14 @@ vec![0, 1, 2]
 );
 
 let mut map = HashMap::new();
-map.insert(2usize, "改后第二段".to_string());
+map.insert(
+    2usize,
+    PatchTextData {
+        text: "改后第二段".to_string(),
+        font_family: None,
+        font_size: None,
+    },
+);
 let patched = patch_document_xml_bytes(xml.as_bytes(), &map).expect("patch");
 let reparsed = parse_blocks_from_document_xml(&patched).expect("reparse");
 assert_eq!(reparsed.blocks[2].text, "改后第二段");
@@ -2063,6 +2231,8 @@ title: Some("放假通知".to_string()),
 blocks: vec![CreateDocxBlock {
 text: "各位同事，本周五提前下班。".to_string(),
 is_heading: false,
+font_family: None,
+font_size: None,
 }],
 expected_modified_ms: None,
 force_overwrite: false,
@@ -2078,6 +2248,8 @@ target_path: path_str.clone(),
 updates: vec![PatchBlockUpdate {
 id: 1,
 text: "各位同事，本周五16:00提前下班。\u{0}".to_string(),
+font_family: None,
+font_size: None,
 }],
 expected_modified_ms: None,
 force_overwrite: false,
@@ -2093,6 +2265,8 @@ target_path: path_str.clone(),
 updates: vec![PatchBlockUpdate {
 id: 999,
 text: "x".to_string(),
+font_family: None,
+font_size: None,
 }],
 expected_modified_ms: None,
 force_overwrite: false,
@@ -2113,7 +2287,14 @@ let parsed = parse_blocks_from_document_xml(xml.as_bytes()).expect("parse");
 let texts: Vec<&str> = parsed.blocks.iter().map(|b| b.text.as_str()).collect();
 assert_eq!(texts, vec!["正文", "第二段"]);
 let mut map = HashMap::new();
-map.insert(0usize, "新正文".to_string());
+map.insert(
+    0usize,
+    PatchTextData {
+        text: "新正文".to_string(),
+        font_family: None,
+        font_size: None,
+    },
+);
 let patched = patch_document_xml_bytes(xml.as_bytes(), &map).expect("patch");
 let out = String::from_utf8(patched).unwrap();
 assert!(out.contains("新正文"));
@@ -2180,5 +2361,35 @@ fn docx_outline_levels_resolve_styles_and_based_on() {
     let parsed = parse_blocks_from_document_xml_with_styles(doc_xml.as_bytes(), &map).expect("parse");
     let levels: Vec<Option<u8>> = parsed.blocks.iter().map(|b| b.outline_level).collect();
     assert_eq!(levels, vec![Some(1), Some(2), Some(3), None]);
+}
+
+#[test]
+fn docx_patch_updates_font_family_and_size_while_preserving_media() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:body>
+<w:p>
+  <w:r><w:rPr><w:b/><w:rFonts w:ascii="Arial" w:eastAsia="黑体"/><w:sz w:val="24"/></w:rPr><w:t>旧文本</w:t></w:r>
+  <w:r><w:drawing><w:inline/></w:drawing></w:r>
+</w:p>
+</w:body>
+</w:document>"#;
+    let mut map = HashMap::new();
+    map.insert(
+        0usize,
+        PatchTextData {
+            text: "已换字体正文".to_string(),
+            font_family: Some("宋体".to_string()),
+            font_size: Some(14.5),
+        },
+    );
+    let patched = patch_document_xml_bytes(xml.as_bytes(), &map).expect("patch font");
+    let out = String::from_utf8(patched).unwrap();
+    assert!(out.contains("已换字体正文"));
+    assert!(out.contains("<w:b/>"), "bold must survive: {}", out);
+    assert!(out.contains(r#"w:eastAsia="宋体""#), "font override missing: {}", out);
+    assert!(out.contains(r#"w:val="29""#), "14.5pt = 29 half-pt missing: {}", out);
+    assert!(!out.contains(r#"w:eastAsia="黑体""#), "old font should be replaced: {}", out);
+    assert!(out.contains("<w:drawing>"), "media run must survive: {}", out);
 }
 }

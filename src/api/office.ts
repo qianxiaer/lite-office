@@ -24,6 +24,7 @@ export interface CellStyle {
   align?: "left" | "center" | "right" | null;
   v_align?: "top" | "middle" | "bottom" | null;
   wrap_text?: boolean;
+  font_family?: string | null;
   font_size?: number | null;
   color?: string | null;
   bg_color?: string | null;
@@ -57,6 +58,11 @@ export interface SheetPageSetup {
   margin_right_mm?: number | null;
   margin_top_mm?: number | null;
   margin_bottom_mm?: number | null;
+  horizontal_centered?: boolean;
+  vertical_centered?: boolean;
+  grid_lines?: boolean | null;
+  headings?: boolean | null;
+  print_title_rows?: [number, number] | null;
 }
 
 export interface SheetData {
@@ -88,12 +94,15 @@ export interface SpreadsheetData {
   file_modified_ms?: number | null;
   warnings?: string[];
   load_incomplete?: boolean;
+  default_font_family?: string | null;
+  default_font_size?: number | null;
+  col_width_mdw?: number | null;
 }
 
 export interface SaveSpreadsheetRequest {
   target_path: string;
-  source_path: string | null;
-  format: "xlsx" | "csv";
+  source_path?: string | null;
+  format: string;
   encoding?: string | null;
   sheets: SheetData[];
   preserve_original: boolean;
@@ -102,6 +111,9 @@ export interface SaveSpreadsheetRequest {
   expected_modified_ms?: number | null;
   force_overwrite?: boolean;
   load_incomplete?: boolean;
+  default_font_family?: string | null;
+  default_font_size?: number | null;
+  col_width_mdw?: number | null;
 }
 
 export interface SaveResult {
@@ -137,11 +149,21 @@ export interface WordDocumentData {
 export interface PatchBlockUpdate {
   id: number;
   text: string;
+  font_family?: string | null;
+  font_size?: number | null;
 }
 
 export interface CreateDocxBlock {
   text: string;
   is_heading: boolean;
+  font_family?: string | null;
+  font_size?: number | null;
+}
+
+export interface SystemFontItem {
+  label: string;
+  family: string;
+  css_family: string;
 }
 
 export interface PrinterInfo {
@@ -283,6 +305,9 @@ export interface PrintConfig {
   } | null;
   showGrid: boolean;
   showHeaders: boolean;
+  horizontalCentered?: boolean;
+  verticalCentered?: boolean;
+  showPageNumbers?: boolean;
   pageRange?: string;
   pptIncludeNotes?: boolean;
   ignorePrintArea?: boolean;
@@ -478,6 +503,11 @@ export async function listPrinters(): Promise<PrinterInfo[]> {
     ];
   }
   return callInvoke<PrinterInfo[]>("list_printers");
+}
+
+export async function listSystemFonts(): Promise<SystemFontItem[]> {
+  if (!isTauriRuntime()) return [];
+  return callInvoke<SystemFontItem[]>("list_system_fonts");
 }
 
 export async function subscribeFileDrop(

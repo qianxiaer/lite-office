@@ -19,6 +19,9 @@ export interface ExcelPrintPreviewPayload {
   startCol?: number;
   hasPrintArea?: boolean;
   printAreaLabel?: string | null;
+  defaultFontFamily?: string | null;
+  defaultFontSizePt?: number;
+  repeatRowCount?: number;
   truncatedPreview: boolean;
   colWidths: number[];
   rowHeights?: number[];

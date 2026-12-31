@@ -114,6 +114,11 @@ function setExcelScalePercent(raw: string) {
   });
 }
 
+function stepExcelScalePercent(delta: number) {
+  const cur = localCfg.value.excelScalePercent ?? 100;
+  setExcelScalePercent(String(cur + delta));
+}
+
 function onModalKeydown(e: KeyboardEvent) {
   if (e.key === "Escape" && props.open) emit("close");
 }
@@ -289,6 +294,14 @@ function handlePrint() {
             <p v-if="isFlowEstimated && pageRangeMode === 'custom'" class="hint-text">
               提示：表格/Markdown 为估算分页，建议同时在系统打印窗口核对最终页码。
             </p>
+            <label class="checkbox-row" style="margin-top: 6px">
+              <input
+                type="checkbox"
+                :checked="Boolean(localCfg.showPageNumbers)"
+                @change="update('showPageNumbers', ($event.target as HTMLInputElement).checked)"
+              />
+              <span>页脚显示页码（第 X 页 / 共 Y 页）</span>
+            </label>
           </section>
 
           <!-- Excel options -->
@@ -332,6 +345,14 @@ function handlePrint() {
             <div v-if="activeExcelScaleMode === 'percent'" class="scale-percent-row">
               <span>缩放比例</span>
               <div class="scale-percent-input-wrap">
+                <button
+                  type="button"
+                  class="btn btn-outline btn-xs scale-step-btn"
+                  title="缩小 5%"
+                  @click="stepExcelScalePercent(-5)"
+                >
+                  -
+                </button>
                 <input
                   type="number"
                   min="30"
@@ -342,7 +363,33 @@ function handlePrint() {
                   @change="setExcelScalePercent(($event.target as HTMLInputElement).value)"
                 />
                 <span>%</span>
+                <button
+                  type="button"
+                  class="btn btn-outline btn-xs scale-step-btn"
+                  title="放大 5%"
+                  @click="stepExcelScalePercent(5)"
+                >
+                  +
+                </button>
               </div>
+            </div>
+            <div class="center-check-row">
+              <label class="checkbox-row">
+                <input
+                  type="checkbox"
+                  :checked="Boolean(localCfg.horizontalCentered)"
+                  @change="update('horizontalCentered', ($event.target as HTMLInputElement).checked)"
+                />
+                <span>水平居中</span>
+              </label>
+              <label class="checkbox-row">
+                <input
+                  type="checkbox"
+                  :checked="Boolean(localCfg.verticalCentered)"
+                  @change="update('verticalCentered', ($event.target as HTMLInputElement).checked)"
+                />
+                <span>垂直居中</span>
+              </label>
             </div>
             <label
               v-if="previewPayload?.kind === 'excel' && previewPayload.hasPrintArea"
@@ -642,7 +689,7 @@ function handlePrint() {
 }
 
 .scale-percent-input-wrap input {
-  width: 68px;
+  width: 58px;
   height: 26px;
   padding: 0 6px;
   border: 1px solid var(--border);
@@ -650,6 +697,19 @@ function handlePrint() {
   background: var(--bg-surface);
   font-size: 12.5px;
   text-align: right;
+}
+
+.scale-step-btn {
+  width: 24px;
+  height: 26px;
+  padding: 0;
+  justify-content: center;
+}
+
+.center-check-row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
 }
 
 .range-input:focus {

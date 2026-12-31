@@ -18,6 +18,7 @@ import {
   type ExcelPrintPreviewPayload,
   type PrintPreviewPayload,
 } from "../utils/printLayout";
+import { fontFamilyToCss } from "../utils/fonts";
 import PptSlideRenderer from "./PptSlideRenderer.vue";
 
 const props = defineProps<{
@@ -38,7 +39,7 @@ const viewportEl = ref<HTMLElement | null>(null);
 const measureHostEl = ref<HTMLElement | null>(null);
 const viewportW = ref(720);
 const viewportH = ref(560);
-const zoomMode = ref<ZoomMode>("fit-width");
+const zoomMode = ref<ZoomMode>("fit-page");
 const customScale = ref(0.85);
 const currentViewPage = ref(1);
 const onlySelectedPages = ref(false);
@@ -72,13 +73,24 @@ const excelTableWidthPx = computed(() => {
 const excelTableStyle = computed(() => {
   if (props.payload?.kind !== "excel") return undefined;
   const s = activeExcelScale.value;
+  const defaultPt = props.payload.defaultFontSizePt ?? 11;
   return {
     tableLayout: "fixed" as const,
     width: `${excelTableWidthPx.value}px`,
-    fontSize: `${(10 * s).toFixed(2)}pt`,
-    "--print-pad-y": `${(2.5 * s).toFixed(2)}px`,
-    "--print-pad-x": `${(4.5 * s).toFixed(2)}px`,
+    fontFamily: fontFamilyToCss(props.payload.defaultFontFamily || "等线"),
+    fontSize: `${(defaultPt * s).toFixed(2)}pt`,
+    "--print-pad-y": `${(1.5 * s).toFixed(2)}px`,
+    "--print-pad-x": `${(3.0 * s).toFixed(2)}px`,
+    marginLeft: props.config.horizontalCentered ? "auto" : undefined,
+    marginRight: props.config.horizontalCentered ? "auto" : undefined,
   };
+});
+
+const excelRepeatIndices = computed(() => {
+  if (props.payload?.kind !== "excel") return [];
+  const raw = props.payload.repeatRowCount ?? 0;
+  const count = Math.max(0, Math.min(raw, props.payload.rows - 1));
+  return Array.from({ length: count }, (_, i) => i);
 });
 
 function excelCellStyle(cell: ExcelPrintCell): Record<string, string | undefined> {
@@ -303,6 +315,11 @@ async function measureExcel(
   const headEl = table.querySelector("thead") as HTMLElement | null;
   const headH = headEl ? headEl.getBoundingClientRect().height : 0;
   const bodyRows = Array.from(table.querySelectorAll("tbody tr")) as HTMLElement[];
+  const repeatCount = Math.max(0, Math.min(p.repeatRowCount ?? 0, bodyRows.length - 1));
+  let repeatHeadH = 0;
+  for (let r = 0; r < repeatCount; r++) {
+    repeatHeadH += Math.max(8, bodyRows[r]?.getBoundingClientRect().height || 18);
+  }
 
   if (
     (mode === "fit-page" || mode === "fit-height") &&
@@ -319,10 +336,10 @@ async function measureExcel(
 
   for (let i = 0; i < bodyRows.length; i++) {
     const rowH = Math.max(8, bodyRows[i].getBoundingClientRect().height || 18);
-    if (currentRows.length > 0 && usedH + rowH > maxH) {
+    if (currentRows.length > 0 && i >= repeatCount && usedH + rowH > maxH) {
       pages.push(currentRows);
       currentRows = [i];
-      usedH = headH + rowH;
+      usedH = headH + repeatHeadH + rowH;
     } else {
       currentRows.push(i);
       usedH += rowH;
@@ -433,6 +450,9 @@ watch(
     () => props.config.excelScalePercent,
     () => props.config.showGrid,
     () => props.config.showHeaders,
+    () => props.config.horizontalCentered,
+    () => props.config.verticalCentered,
+    () => props.config.showPageNumbers,
   ],
   () => {
     void recomputePagination();
@@ -663,7 +683,11 @@ const visiblePageNumbers = computed(() => {
             </div>
 
             <!-- Excel Page -->
-            <div v-else-if="payload?.kind === 'excel'" class="paper-flow-clip">
+            <div
+              v-else-if="payload?.kind === 'excel'"
+              class="paper-flow-clip"
+              :class="{ 'v-centered': Boolean(config.verticalCentered) }"
+            >
               <table
                 class="excel-print-table preview-excel-table"
                 :class="{ 'show-grid': config.showGrid }"
@@ -680,11 +704,30 @@ const visiblePageNumbers = computed(() => {
                     :style="{ width: `${((w > 0 ? w : 108) * activeExcelScale).toFixed(2)}px` }"
                   />
                 </colgroup>
-                <thead v-if="config.showHeaders">
-                  <tr>
+                <thead v-if="config.showHeaders || (pageNum > 1 && excelRepeatIndices.length > 0)">
+                  <tr v-if="config.showHeaders">
                     <th></th>
                     <th v-for="c in payload.cols" :key="c">{{ colLabel((payload.startCol ?? 0) + c - 1) }}</th>
                   </tr>
+                  <template v-if="pageNum > 1 && excelRepeatIndices.length > 0">
+                    <tr
+                      v-for="rIdx in excelRepeatIndices"
+                      :key="`rep-${rIdx}`"
+                      :style="excelRowStyle(rIdx)"
+                    >
+                      <th v-if="config.showHeaders">{{ (payload.startRow ?? 0) + rIdx + 1 }}</th>
+                      <template v-for="(cell, cIdx) in payload.cells[rIdx] || []" :key="cIdx">
+                        <td
+                          v-if="!cell.hidden"
+                          :rowspan="cell.rowSpan"
+                          :colspan="cell.colSpan"
+                          :style="excelCellStyle(cell)"
+                        >
+                          {{ cell.text }}
+                        </td>
+                      </template>
+                    </tr>
+                  </template>
                 </thead>
                 <tbody>
                   <tr v-for="rIdx in excelRowPages[pageNum - 1] || []" :key="rIdx" :style="excelRowStyle(rIdx)">
@@ -735,6 +778,13 @@ const visiblePageNumbers = computed(() => {
               class="paper-flow-clip md-paper-preview"
               v-html="markdownHtmlPages[pageNum - 1] || ''"
             />
+            <div
+              v-if="config.showPageNumbers"
+              class="paper-page-footer"
+              :style="{ bottom: `${Math.max(4, Math.round(paper.marginBottomPx * 0.32))}px` }"
+            >
+              第 {{ pageNum }} 页 / 共 {{ totalPages }} 页
+            </div>
           </div>
         </div>
 
@@ -933,7 +983,7 @@ const visiblePageNumbers = computed(() => {
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: 20px 18px 28px;
+  padding: 20px 24px 44px;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -1026,6 +1076,23 @@ const visiblePageNumbers = computed(() => {
   overflow: hidden;
 }
 
+.paper-flow-clip.v-centered {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+
+.paper-page-footer {
+  position: absolute;
+  left: 0;
+  right: 0;
+  text-align: center;
+  font-size: 9pt;
+  color: #475569;
+  pointer-events: none;
+  font-variant-numeric: tabular-nums;
+}
+
 /* Excel preview table matches print.css */
 .preview-excel-table,
 .measure-excel-table {
@@ -1039,7 +1106,7 @@ const visiblePageNumbers = computed(() => {
 .preview-excel-table td,
 .measure-excel-table th,
 .measure-excel-table td {
-  padding: var(--print-pad-y, 2.5px) var(--print-pad-x, 4.5px);
+  padding: var(--print-pad-y, 1.5px) var(--print-pad-x, 3px);
   line-height: 1.25;
   box-sizing: border-box;
   word-break: break-word;
