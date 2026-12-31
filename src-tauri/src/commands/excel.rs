@@ -2040,13 +2040,41 @@ fn save_as_xlsx(req: &SaveSpreadsheetRequest, target: &Path) -> Result<Vec<Strin
             }
         }
 
+        let default_row_pt = {
+            let d = *ws.get_sheet_format_properties().get_default_row_height();
+            if d > 0.0 { d } else { 15.0 }
+        };
+        if req.preserve_original {
+            let loaded_rows = sheet_data.rows.min(MAX_EDIT_ROWS) as u32;
+            let row_nums_to_clear: Vec<u32> = ws
+                .get_row_dimensions()
+                .iter()
+                .filter_map(|rd| {
+                    let rn = *rd.get_row_num();
+                    let idx = rn.checked_sub(1)? as usize;
+                    if rn <= loaded_rows && *rd.get_custom_height() {
+                        let desired = sheet_data.row_heights.get(idx).copied().unwrap_or(0.0);
+                        if desired <= 0.0 {
+                            return Some(rn);
+                        }
+                    }
+                    None
+                })
+                .collect();
+            for rn in row_nums_to_clear {
+                let row_dim = ws.get_row_dimension_mut(&rn);
+                row_dim.set_height(default_row_pt);
+                // `Row::set_height` flips custom_height back to true, so clear afterwards.
+                row_dim.set_custom_height(false);
+            }
+        }
         for (r_idx, h_px) in sheet_data.row_heights.iter().enumerate().take(MAX_EDIT_ROWS) {
             if *h_px > 0.0 {
                 let row_num = (r_idx + 1) as u32;
                 let pt = ((*h_px / ROW_HEIGHT_PX_PER_PT).clamp(10.0, 600.0) * 100.0).round() / 100.0;
                 if req.preserve_original {
                     if let Some(existing) = ws.get_row_dimension(&row_num) {
-                        if (*existing.get_height() - pt).abs() <= 0.5 {
+                        if (*existing.get_height() - pt).abs() <= 0.5 && *existing.get_custom_height() {
                             continue;
                         }
                     }
@@ -3150,5 +3178,49 @@ mod tests {
         let c3 = get(2, 2).expect("C3");
         assert!(c3.style.as_ref().is_some_and(|s| s.wrap_text));
         assert!(!sh.row_heights.is_empty());
+    }
+
+    #[test]
+    fn xlsx_reset_row_height_in_preserve_mode_clears_custom_height() {
+        let tmp_dir = unique_test_dir("row_ht_reset");
+        let path = tmp_dir.join("row_reset.xlsx");
+        let mut sheet = sheet_with(vec![CellEntry {
+            row: 0,
+            col: 0,
+            value: "自定义行高".to_string(),
+            formula: None,
+            style: None,
+            num_fmt: None,
+        }]);
+        sheet.row_heights = vec![64.0];
+        save_spreadsheet_inner(save_req(&path, vec![sheet])).expect("seed save");
+
+        let mut loaded =
+            open_spreadsheet_inner(path.to_string_lossy().into_owned()).expect("open seeded");
+        assert!(
+            loaded.sheets[0].row_heights.first().copied().unwrap_or(0.0) >= 60.0,
+            "expected custom row height, got {:?}",
+            loaded.sheets[0].row_heights
+        );
+
+        loaded.sheets[0].row_heights[0] = 0.0;
+        let mut req = save_req(&path, loaded.sheets);
+        req.preserve_original = true;
+        req.source_path = Some(path.to_string_lossy().into_owned());
+        save_spreadsheet_inner(req).expect("preserve reset height");
+
+        let reopened =
+            open_spreadsheet_inner(path.to_string_lossy().into_owned()).expect("reopen reset");
+        assert!(
+            reopened.sheets[0]
+                .row_heights
+                .first()
+                .copied()
+                .unwrap_or(0.0)
+                <= 0.0,
+            "custom row height should be cleared, got {:?}",
+            reopened.sheets[0].row_heights
+        );
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -1798,6 +1798,7 @@ onBeforeUnmount(() => {
             @update-stats="tab.stats = $event"
             @apply-patch="handleWordApplyPatch(tab, $event)"
             @notice="toast($event, 'info')"
+            @request-print="openPrintModal"
           />
           <PptWorkspace
             v-else-if="tab.kind === 'ppt' && tab.ppt"
@@ -1807,6 +1808,7 @@ onBeforeUnmount(() => {
             @dirty="markTabDirty(tab, $event)"
             @update-stats="tab.stats = $event"
             @notice="toast($event, 'info')"
+            @request-print="openPrintModal"
           />
           <MarkdownWorkspace
             v-else-if="tab.kind === 'markdown' && tab.markdown"
@@ -1815,6 +1817,7 @@ onBeforeUnmount(() => {
             @dirty="markTabDirty(tab, $event)"
             @update-stats="tab.stats = $event"
             @notice="toast($event, 'info')"
+            @request-print="openPrintModal"
           />
         </div>
       </template>

@@ -63,6 +63,15 @@ function colLabel(idx: number): string {
   return s;
 }
 
+function excelRowStyle(rIdx: number): Record<string, string> | undefined {
+  if (props.payload?.kind !== "excel") return undefined;
+  const h = props.payload.rowHeights?.[rIdx];
+  if (typeof h === "number" && Number.isFinite(h) && h > 0) {
+    return { height: `${Math.round(h)}px` };
+  }
+  return undefined;
+}
+
 /** Total rendered physical pages across all document kinds. */
 const totalPages = computed(() => {
   const p = props.payload;
@@ -575,7 +584,7 @@ const visiblePageNumbers = computed(() => {
                   </tr>
                 </thead>
                 <tbody>
-                  <tr v-for="rIdx in excelRowPages[pageNum - 1] || []" :key="rIdx">
+                  <tr v-for="rIdx in excelRowPages[pageNum - 1] || []" :key="rIdx" :style="excelRowStyle(rIdx)">
                     <th v-if="config.showHeaders">{{ rIdx + 1 }}</th>
                     <template v-for="(cell, cIdx) in payload.cells[rIdx] || []" :key="cIdx">
                       <td
@@ -658,7 +667,7 @@ const visiblePageNumbers = computed(() => {
           </tr>
         </thead>
         <tbody>
-          <tr v-for="(row, rIdx) in payload.cells" :key="rIdx">
+          <tr v-for="(row, rIdx) in payload.cells" :key="rIdx" :style="excelRowStyle(rIdx)">
             <th v-if="config.showHeaders">{{ rIdx + 1 }}</th>
             <template v-for="(cell, cIdx) in row" :key="cIdx">
               <td

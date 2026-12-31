@@ -22,6 +22,7 @@ import {
 } from "lucide-vue-next";
 import type { MarkdownDocumentData } from "../api/office";
 import type { MarkdownPrintPreviewPayload } from "../utils/printLayout";
+import ContextMenu, { type ContextMenuItem } from "./ContextMenu.vue";
 
 const props = defineProps<{
   data: MarkdownDocumentData;
@@ -31,6 +32,7 @@ const emit = defineEmits<{
   (e: "dirty", dirty: boolean): void;
   (e: "update-stats", stats: string): void;
   (e: "notice", text: string): void;
+  (e: "request-print"): void;
 }>();
 
 interface TocItem {
@@ -301,6 +303,245 @@ function getPrintPreviewData(): MarkdownPrintPreviewPayload {
   };
 }
 
+const mdCtxMenu = ref<{ open: boolean; x: number; y: number; items: ContextMenuItem[] }>({
+  open: false,
+  x: 0,
+  y: 0,
+  items: [],
+});
+
+async function copyMdText(text: string) {
+  try {
+    await navigator.clipboard.writeText(text);
+    emit("notice", "已复制到剪贴板");
+  } catch {
+    emit("notice", "无法写入系统剪贴板");
+  }
+}
+
+async function copyOrCutMdSelection(isCut: boolean) {
+  const ta = editorEl.value;
+  if (!ta) return;
+  const start = ta.selectionStart;
+  const end = ta.selectionEnd;
+  if (end <= start) return;
+  const selected = draftContent.value.slice(start, end);
+  await copyMdText(selected);
+  if (isCut) {
+    draftContent.value = draftContent.value.slice(0, start) + draftContent.value.slice(end);
+    onInput();
+    await nextTick();
+    ta.focus();
+    ta.setSelectionRange(start, start);
+  }
+}
+
+async function pasteIntoMdEditor() {
+  const ta = editorEl.value;
+  if (!ta) return;
+  try {
+    const clip = await navigator.clipboard.readText();
+    if (!clip) return;
+    const start = ta.selectionStart;
+    const end = ta.selectionEnd;
+    draftContent.value = draftContent.value.slice(0, start) + clip + draftContent.value.slice(end);
+    onInput();
+    await nextTick();
+    ta.focus();
+    const pos = start + clip.length;
+    ta.setSelectionRange(pos, pos);
+  } catch {
+    emit("notice", "浏览器限制读取剪贴板，请直接使用 Ctrl+V 粘贴");
+  }
+}
+
+function onEditorContextMenu(e: MouseEvent) {
+  e.preventDefault();
+  const ta = editorEl.value;
+  const hasSel = Boolean(ta && ta.selectionEnd > ta.selectionStart);
+  const items: ContextMenuItem[] = [
+    {
+      id: "md-ed-copy",
+      label: "复制",
+      shortcut: "Ctrl+C",
+      disabled: !hasSel,
+      action: () => void copyOrCutMdSelection(false),
+    },
+    {
+      id: "md-ed-cut",
+      label: "剪切",
+      shortcut: "Ctrl+X",
+      disabled: !hasSel,
+      action: () => void copyOrCutMdSelection(true),
+    },
+    {
+      id: "md-ed-paste",
+      label: "粘贴",
+      shortcut: "Ctrl+V",
+      action: () => void pasteIntoMdEditor(),
+    },
+    { kind: "divider" },
+    {
+      id: "md-ed-insert-sub",
+      label: "快捷插入",
+      children: [
+        { id: "md-ins-h2", label: "二级标题", action: () => insertSnippet("\n## ", "\n", "小节标题") },
+        { id: "md-ins-bold", label: "粗体", action: () => insertSnippet("**", "**", "加粗文本") },
+        { id: "md-ins-italic", label: "斜体", action: () => insertSnippet("*", "*", "斜体文本") },
+        { id: "md-ins-quote", label: "引用块", action: () => insertSnippet("\n> ", "\n", "引用内容") },
+        { id: "md-ins-code", label: "代码块", action: () => insertSnippet("\n```text\n", "\n```\n", "代码内容") },
+        {
+          id: "md-ins-tbl",
+          label: "表格",
+          action: () => insertSnippet("\n| 列一 | 列二 |\n| :--- | :--- |\n| 内容 | 内容 |\n"),
+        },
+        { id: "md-ins-hr", label: "分割线", action: () => insertSnippet("\n---\n") },
+      ],
+    },
+    {
+      id: "md-ed-find",
+      label: "查找",
+      shortcut: "Ctrl+F",
+      action: () => {
+        searchOpen.value = true;
+        void nextTick(() => searchInputEl.value?.focus());
+      },
+    },
+    { kind: "divider" },
+    {
+      id: "md-ed-mode-sub",
+      label: "视图模式",
+      children: [
+        {
+          id: "md-m-prev",
+          label: "阅读 & 打印",
+          checked: activeMode.value === "preview",
+          action: () => {
+            activeMode.value = "preview";
+          },
+        },
+        {
+          id: "md-m-split",
+          label: "分栏编辑",
+          checked: activeMode.value === "split",
+          action: () => {
+            activeMode.value = "split";
+          },
+        },
+        {
+          id: "md-m-edit",
+          label: "源码编辑",
+          checked: activeMode.value === "edit",
+          action: () => {
+            activeMode.value = "edit";
+          },
+        },
+      ],
+    },
+    {
+      id: "md-ed-print",
+      label: "打印预览...",
+      shortcut: "Ctrl+P",
+      action: () => emit("request-print"),
+    },
+  ];
+  mdCtxMenu.value = { open: true, x: e.clientX, y: e.clientY, items };
+}
+
+function onPreviewContextMenu(e: MouseEvent) {
+  e.preventDefault();
+  const selText = (window.getSelection()?.toString() || "").trim();
+  const items: ContextMenuItem[] = [
+    selText
+      ? {
+          id: "md-pv-copy-sel",
+          label: "复制选中文字",
+          shortcut: "Ctrl+C",
+          action: () => void copyMdText(selText),
+        }
+      : {
+          id: "md-pv-copy-all",
+          label: "复制全文 Markdown",
+          action: () => void copyMdText(draftContent.value),
+        },
+    { kind: "divider" },
+    {
+      id: "md-pv-toc",
+      label: "显示目录大纲",
+      checked: showToc.value && tocItems.value.length > 0,
+      disabled: tocItems.value.length === 0,
+      action: () => {
+        showToc.value = !showToc.value;
+      },
+    },
+    {
+      id: "md-pv-mode-sub",
+      label: "视图模式",
+      children: [
+        {
+          id: "md-pv-m-prev",
+          label: "阅读 & 打印",
+          checked: activeMode.value === "preview",
+          action: () => {
+            activeMode.value = "preview";
+          },
+        },
+        {
+          id: "md-pv-m-split",
+          label: "分栏编辑",
+          checked: activeMode.value === "split",
+          action: () => {
+            activeMode.value = "split";
+          },
+        },
+        {
+          id: "md-pv-m-edit",
+          label: "源码编辑",
+          checked: activeMode.value === "edit",
+          action: () => {
+            activeMode.value = "edit";
+          },
+        },
+      ],
+    },
+    {
+      id: "md-pv-zoom-sub",
+      label: `页面缩放 (${zoom.value}%)`,
+      children: [
+        {
+          id: "md-z-in",
+          label: "放大 +10%",
+          action: () => {
+            zoom.value = Math.min(160, zoom.value + 10);
+          },
+        },
+        {
+          id: "md-z-out",
+          label: "缩小 -10%",
+          action: () => {
+            zoom.value = Math.max(70, zoom.value - 10);
+          },
+        },
+        {
+          id: "md-z-reset",
+          label: "恢复默认 (100%)",
+          action: () => {
+            zoom.value = 100;
+          },
+        },
+      ],
+    },
+    { kind: "divider" },
+    {
+      id: "md-pv-print",
+      label: "打印预览...",
+      shortcut: "Ctrl+P",
+      action: () => emit("request-print"),
+    },
+  ];
+  mdCtxMenu.value = { open: true, x: e.clientX, y: e.clientY, items };
+}
+
 defineExpose({
   getContent,
   markSaved,
@@ -432,6 +673,7 @@ defineExpose({
           placeholder="在此输入 Markdown 内容（支持标题、列表、表格、任务清单与代码块）..."
           @input="onInput"
           @keydown="onEditorKeydown"
+          @contextmenu="onEditorContextMenu"
         ></textarea>
       </div>
 
@@ -440,6 +682,7 @@ defineExpose({
         ref="previewScrollEl"
         class="md-preview-scroll"
         :class="{ 'print-only': activeMode === 'edit' }"
+        @contextmenu="onPreviewContextMenu"
       >
         <div
           class="md-zoom-frame"
@@ -473,6 +716,14 @@ defineExpose({
         </button>
       </aside>
     </div>
+
+    <ContextMenu
+      :open="mdCtxMenu.open"
+      :x="mdCtxMenu.x"
+      :y="mdCtxMenu.y"
+      :items="mdCtxMenu.items"
+      @close="mdCtxMenu.open = false"
+    />
   </div>
 </template>
 

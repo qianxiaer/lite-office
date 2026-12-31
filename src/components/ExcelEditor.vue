@@ -29,6 +29,7 @@ import type {
   SpreadsheetData,
 } from "../api/office";
 import type { ExcelPrintCell, ExcelPrintPreviewPayload } from "../utils/printLayout";
+import ContextMenu, { type ContextMenuItem } from "./ContextMenu.vue";
 
 const props = withDefaults(
   defineProps<{
@@ -1288,9 +1289,8 @@ function structuralBlocked(axis: "row" | "col", delta: 1 | -1): boolean {
   return false;
 }
 
-function insertRowBelow() {
+function insertRowAt(at: number) {
   if (structuralBlocked("row", 1)) return;
-  const at = selectedRow.value + 1;
   structuralChange("row", at, 1, (sheet) => {
     for (const c of sheet.cells) if (c.row >= at) c.row += 1;
     if (sheet.row_heights && sheet.row_heights.length > 0) {
@@ -1302,34 +1302,77 @@ function insertRowBelow() {
   });
 }
 
-function deleteSelectedRow() {
-  if (structuralBlocked("row", -1)) return;
-  const at = selectedRow.value;
-  const sheet = activeSheet.value;
-  if (sheet.rows <= 1) return;
-  const hasData = sheet.cells.some(
-    (c) => c.row === at && (c.value !== "" || c.formula)
-  );
-  if (hasData && !window.confirm(`第 ${at + 1} 行有数据，确定删除整行吗？（可用撤销恢复）`)) {
-    return;
-  }
-  structuralChange("row", at, -1, (sh) => {
-    sh.cells = sh.cells
-      .filter((c) => c.row !== at)
-      .map((c) => (c.row > at ? { ...c, row: c.row - 1 } : c));
-    if (sh.row_heights && at < sh.row_heights.length) {
-      sh.row_heights.splice(at, 1);
-    }
-    sh.rows -= 1;
-    if (sh.total_rows > 0) sh.total_rows -= 1;
-  });
-  if (selectedRow.value >= sheet.rows) selectedRow.value = sheet.rows - 1;
-  selEndRow.value = Math.min(selEndRow.value, sheet.rows - 1);
+function insertRowAbove() {
+  insertRowAt(selectionRect.value.r0);
 }
 
-function insertColRight() {
+function insertRowBelow() {
+  insertRowAt(selectionRect.value.r1 + 1);
+}
+
+function deleteSelectedRows(r0 = selectionRect.value.r0, r1 = selectionRect.value.r1) {
+  if (structuralBlocked("row", -1)) return;
+  const sheet = activeSheet.value;
+  const start = Math.max(0, r0);
+  const end = Math.min(sheet.rows - 1, r1);
+  const count = end - start + 1;
+  if (count <= 0 || sheet.rows - count < 1) {
+    emit("notice", "至少需保留 1 行，无法删除全部行。");
+    return;
+  }
+  const hasData = sheet.cells.some(
+    (c) => c.row >= start && c.row <= end && (c.value !== "" || c.formula)
+  );
+  const rangeLabel = start === end ? `第 ${start + 1} 行` : `第 ${start + 1}–${end + 1} 行`;
+  if (hasData && !window.confirm(`${rangeLabel}有数据，确定删除吗？（可用撤销恢复）`)) {
+    return;
+  }
+  const prev = cloneSheet(sheet);
+  sheet.cells = sheet.cells
+    .filter((c) => c.row < start || c.row > end)
+    .map((c) => (c.row > end ? { ...c, row: c.row - count } : c));
+  if (sheet.row_heights && sheet.row_heights.length > start) {
+    sheet.row_heights.splice(start, Math.min(count, sheet.row_heights.length - start));
+  }
+  sheet.rows -= count;
+  if (sheet.total_rows > 0) sheet.total_rows = Math.max(0, sheet.total_rows - count);
+
+  // Adjust formula refs & merges row-by-row from bottom up for multi-row delete
+  for (let i = count - 1; i >= 0; i--) {
+    const at = start + i;
+    for (const cell of sheet.cells) {
+      if (cell.formula) {
+        cell.formula = adjustFormulaRefs(cell.formula, "row", at, -1);
+      }
+    }
+    sheet.merges = sheet.merges
+      .map((m) => {
+        const rows = adjustInterval(m.start_row, m.end_row, at, -1);
+        if (!rows) return null;
+        if (rows[0] === rows[1] && m.start_col === m.end_col) return null;
+        return { start_row: rows[0], end_row: rows[1], start_col: m.start_col, end_col: m.end_col };
+      })
+      .filter((m): m is MergeRange => m !== null);
+  }
+  const map = sheetCellMap(sheet);
+  for (const cell of sheet.cells) {
+    if (cell.formula) {
+      const res = evalFormula(cell.formula, sheet, map, new Set(), 0);
+      if (res !== null) cell.value = res;
+    }
+  }
+  pushSheetUndo(activeSheetIdx.value, prev, cloneSheet(sheet));
+  emit("dirty");
+  selectedRow.value = Math.min(start, sheet.rows - 1);
+  selEndRow.value = selectedRow.value;
+}
+
+function deleteSelectedRow() {
+  deleteSelectedRows(selectedRow.value, selectedRow.value);
+}
+
+function insertColAt(at: number) {
   if (structuralBlocked("col", 1)) return;
-  const at = selectedCol.value + 1;
   structuralChange("col", at, 1, (sheet) => {
     for (const c of sheet.cells) if (c.col >= at) c.col += 1;
     ensureColWidths(sheet);
@@ -1339,30 +1382,71 @@ function insertColRight() {
   });
 }
 
-function deleteSelectedCol() {
+function insertColLeft() {
+  insertColAt(selectionRect.value.c0);
+}
+
+function insertColRight() {
+  insertColAt(selectionRect.value.c1 + 1);
+}
+
+function deleteSelectedCols(c0 = selectionRect.value.c0, c1 = selectionRect.value.c1) {
   if (structuralBlocked("col", -1)) return;
-  const at = selectedCol.value;
   const sheet = activeSheet.value;
-  if (sheet.cols <= 1) return;
-  const hasData = sheet.cells.some(
-    (c) => c.col === at && (c.value !== "" || c.formula)
-  );
-  if (
-    hasData &&
-    !window.confirm(`${colLabel(at)} 列有数据，确定删除整列吗？（可用撤销恢复）`)
-  ) {
+  const start = Math.max(0, c0);
+  const end = Math.min(sheet.cols - 1, c1);
+  const count = end - start + 1;
+  if (count <= 0 || sheet.cols - count < 1) {
+    emit("notice", "至少需保留 1 列，无法删除全部列。");
     return;
   }
-  structuralChange("col", at, -1, (sh) => {
-    sh.cells = sh.cells
-      .filter((c) => c.col !== at)
-      .map((c) => (c.col > at ? { ...c, col: c.col - 1 } : c));
-    ensureColWidths(sh);
-    sh.col_widths.splice(at, 1);
-    sh.cols -= 1;
-    if (sh.total_cols) sh.total_cols -= 1;
-  });
-  if (selectedCol.value >= sheet.cols) selectedCol.value = sheet.cols - 1;
+  const hasData = sheet.cells.some(
+    (c) => c.col >= start && c.col <= end && (c.value !== "" || c.formula)
+  );
+  const rangeLabel = start === end ? `${colLabel(start)} 列` : `${colLabel(start)}–${colLabel(end)} 列`;
+  if (hasData && !window.confirm(`${rangeLabel}有数据，确定删除吗？（可用撤销恢复）`)) {
+    return;
+  }
+  const prev = cloneSheet(sheet);
+  sheet.cells = sheet.cells
+    .filter((c) => c.col < start || c.col > end)
+    .map((c) => (c.col > end ? { ...c, col: c.col - count } : c));
+  ensureColWidths(sheet);
+  sheet.col_widths.splice(start, Math.min(count, sheet.col_widths.length - start));
+  sheet.cols -= count;
+  if (sheet.total_cols) sheet.total_cols = Math.max(0, sheet.total_cols - count);
+
+  for (let i = count - 1; i >= 0; i--) {
+    const at = start + i;
+    for (const cell of sheet.cells) {
+      if (cell.formula) {
+        cell.formula = adjustFormulaRefs(cell.formula, "col", at, -1);
+      }
+    }
+    sheet.merges = sheet.merges
+      .map((m) => {
+        const cols = adjustInterval(m.start_col, m.end_col, at, -1);
+        if (!cols) return null;
+        if (m.start_row === m.end_row && cols[0] === cols[1]) return null;
+        return { start_row: m.start_row, end_row: m.end_row, start_col: cols[0], end_col: cols[1] };
+      })
+      .filter((m): m is MergeRange => m !== null);
+  }
+  const map = sheetCellMap(sheet);
+  for (const cell of sheet.cells) {
+    if (cell.formula) {
+      const res = evalFormula(cell.formula, sheet, map, new Set(), 0);
+      if (res !== null) cell.value = res;
+    }
+  }
+  pushSheetUndo(activeSheetIdx.value, prev, cloneSheet(sheet));
+  emit("dirty");
+  selectedCol.value = Math.min(start, sheet.cols - 1);
+  selEndCol.value = selectedCol.value;
+}
+
+function deleteSelectedCol() {
+  deleteSelectedCols(selectedCol.value, selectedCol.value);
 }
 
 function addSheet() {
@@ -1378,6 +1462,7 @@ function addSheet() {
     rows: 30,
     cols: 12,
     col_widths: Array(12).fill(108),
+    row_heights: [],
     cells: [],
     merges: [],
     total_rows: 0,
@@ -1393,6 +1478,87 @@ function addSheet() {
   currentPage.value = 0;
   selectedRow.value = 0;
   selectedCol.value = 0;
+  selEndRow.value = 0;
+  selEndCol.value = 0;
+  emit("dirty");
+}
+
+function duplicateSheet(idx: number) {
+  if (props.data.sheets.length >= 64) {
+    emit("notice", "已达到工作表数量上限（64 个），无法复制。");
+    return;
+  }
+  const src = props.data.sheets[idx];
+  if (!src) return;
+  const existing = new Set(props.data.sheets.map((sh) => sh.name.trim().toLowerCase()));
+  let suffix = 2;
+  let candidate = `${src.name.slice(0, 26)} (${suffix})`;
+  while (existing.has(candidate.toLowerCase())) {
+    suffix++;
+    candidate = `${src.name.slice(0, 26)} (${suffix})`;
+  }
+  const copy = cloneSheet(src);
+  copy.name = candidate;
+  const insertAt = idx + 1;
+  props.data.sheets.splice(insertAt, 0, copy);
+  pushSheetUndo(insertAt, null, cloneSheet(copy));
+  activeSheetIdx.value = insertAt;
+  currentPage.value = 0;
+  selectedRow.value = 0;
+  selectedCol.value = 0;
+  selEndRow.value = 0;
+  selEndCol.value = 0;
+  emit("dirty");
+}
+
+function renameSheet(idx: number, rawName: string): boolean {
+  const name = rawName.trim();
+  if (!name) {
+    emit("notice", "工作表名称不能为空");
+    return false;
+  }
+  if (name.length > 31) {
+    emit("notice", "工作表名称不能超过 31 个字符");
+    return false;
+  }
+  if (/[\[\]:*?/\\]/.test(name)) {
+    emit("notice", "工作表名称不能包含 []:*?/\\");
+    return false;
+  }
+  if (name.toLowerCase() === "history") {
+    emit("notice", "工作表名称不能为 History（Excel 保留名）");
+    return false;
+  }
+  if (props.data.sheets.some((s, i) => i !== idx && s.name.trim().toLowerCase() === name.toLowerCase())) {
+    emit("notice", `已存在同名工作表「${name}」`);
+    return false;
+  }
+  const sh = props.data.sheets[idx];
+  if (!sh || sh.name === name) return true;
+  const prev = cloneSheet(sh);
+  sh.name = name;
+  pushSheetUndo(idx, prev, cloneSheet(sh));
+  emit("dirty");
+  return true;
+}
+
+function deleteSheet(idx: number) {
+  if (props.data.sheets.length <= 1) {
+    emit("notice", "至少保留一个工作表");
+    return;
+  }
+  const sh = props.data.sheets[idx];
+  if (!sh) return;
+  if (!window.confirm(`确定删除工作表「${sh.name}」吗？（可用撤销恢复）`)) return;
+  const prev = cloneSheet(sh);
+  props.data.sheets.splice(idx, 1);
+  pushSheetUndo(idx, prev, null);
+  activeSheetIdx.value = Math.max(0, Math.min(idx, props.data.sheets.length - 1));
+  currentPage.value = 0;
+  selectedRow.value = 0;
+  selectedCol.value = 0;
+  selEndRow.value = 0;
+  selEndCol.value = 0;
   emit("dirty");
 }
 
@@ -1475,6 +1641,27 @@ function onGridKeydown(e: KeyboardEvent) {
     redo();
     return;
   }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c") {
+    if (!editingCell.value && !(e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement)) {
+      e.preventDefault();
+      void copySelection(false);
+    }
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "x") {
+    if (!editingCell.value && !(e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement)) {
+      e.preventDefault();
+      void copySelection(true);
+    }
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v") {
+    if (!editingCell.value && !(e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement)) {
+      e.preventDefault();
+      void pasteAtSelection();
+    }
+    return;
+  }
   if (e.key === "Escape" && borderMenuOpen.value) {
     borderMenuOpen.value = false;
     return;
@@ -1527,18 +1714,7 @@ function onGridKeydown(e: KeyboardEvent) {
     selectCell(selectedRow.value, s.cols - 1);
   } else if (e.key === "Delete" || e.key === "Backspace") {
     e.preventDefault();
-    applySelectionMutation((_sheet, byCoord, rect) => {
-      for (let r = rect.r0; r <= rect.r1; r++) {
-        for (let c = rect.c0; c <= rect.c1; c++) {
-          if (isHiddenByMerge(r, c, true)) continue;
-          const cur = byCoord.get(`${r}:${c}`);
-          if (cur) {
-            cur.value = "";
-            cur.formula = null;
-          }
-        }
-      }
-    });
+    clearSelectionValues();
   } else if (e.key === "F2") {
     e.preventDefault();
     startEdit(selectedRow.value, selectedCol.value);
@@ -1548,8 +1724,11 @@ function onGridKeydown(e: KeyboardEvent) {
   }
 }
 
-// Column width resize drag
+// Column width & row height resize drag
 const DEFAULT_COL_WIDTH = 108;
+const DEFAULT_ROW_HEIGHT = 24;
+const MIN_ROW_HEIGHT = 18;
+const MAX_ROW_HEIGHT = 600;
 const ROW_HEADER_WIDTH = 46;
 const resizingCol = ref(-1);
 let resizeStartX = 0;
@@ -1557,6 +1736,850 @@ let resizeStartW = 0;
 let resizeChanged = false;
 let prevBodyCursor = "";
 let prevBodyUserSelect = "";
+
+const resizingRow = ref(-1);
+let resizeStartY = 0;
+let resizeStartH = 0;
+let rowResizeTargets: number[] = [];
+let rowResizeBeforeSheet: SheetData | null = null;
+let rowResizeChanged = false;
+const rowResizeTooltip = ref<{ text: string; x: number; y: number } | null>(null);
+
+function ensureRowHeights(sheet: SheetData, minLen: number) {
+  if (!sheet.row_heights) sheet.row_heights = [];
+  while (sheet.row_heights.length < minLen) {
+    sheet.row_heights.push(0);
+  }
+}
+
+function getRowHeight(r: number): number {
+  const h = activeSheet.value.row_heights?.[r];
+  return typeof h === "number" && Number.isFinite(h) && h > 0 ? h : DEFAULT_ROW_HEIGHT;
+}
+
+function setRowsHeight(r0: number, r1: number, px: number) {
+  const sheet = activeSheet.value;
+  const start = Math.max(0, Math.min(r0, r1));
+  const end = Math.min(sheet.rows - 1, Math.max(r0, r1));
+  if (end < start) return;
+  const prev = cloneSheet(sheet);
+  if (px <= 0) {
+    if (sheet.row_heights) {
+      for (let r = start; r <= end && r < sheet.row_heights.length; r++) {
+        sheet.row_heights[r] = 0;
+      }
+    }
+  } else {
+    const clamped = Math.round(Math.max(MIN_ROW_HEIGHT, Math.min(MAX_ROW_HEIGHT, px)));
+    ensureRowHeights(sheet, end + 1);
+    for (let r = start; r <= end; r++) {
+      sheet.row_heights![r] = clamped;
+    }
+  }
+  pushSheetUndo(activeSheetIdx.value, prev, cloneSheet(sheet));
+  emit("dirty");
+}
+
+function setColsWidth(c0: number, c1: number, px: number) {
+  const sheet = activeSheet.value;
+  const start = Math.max(0, Math.min(c0, c1));
+  const end = Math.min(sheet.cols - 1, Math.max(c0, c1));
+  if (end < start) return;
+  const prev = cloneSheet(sheet);
+  ensureColWidths(sheet);
+  const targetW =
+    px <= 0 ? DEFAULT_COL_WIDTH : Math.round(Math.max(48, Math.min(800, px)));
+  for (let c = start; c <= end; c++) {
+    sheet.col_widths[c] = targetW;
+  }
+  pushSheetUndo(activeSheetIdx.value, prev, cloneSheet(sheet));
+  emit("dirty");
+}
+
+function startRowResize(row: number, e: PointerEvent) {
+  e.preventDefault();
+  e.stopPropagation();
+  const sheet = activeSheet.value;
+  const rect = selectionRect.value;
+  const inWholeRowSelection =
+    rect.c0 === 0 &&
+    rect.c1 === sheet.cols - 1 &&
+    row >= rect.r0 &&
+    row <= rect.r1;
+  rowResizeTargets = inWholeRowSelection
+    ? Array.from({ length: rect.r1 - rect.r0 + 1 }, (_, i) => rect.r0 + i)
+    : [row];
+  const maxTarget = Math.max(...rowResizeTargets);
+  rowResizeBeforeSheet = cloneSheet(sheet);
+  ensureRowHeights(sheet, maxTarget + 1);
+
+  resizingRow.value = row;
+  resizeStartY = e.clientY;
+  resizeStartH = getRowHeight(row);
+  rowResizeChanged = false;
+  prevBodyCursor = document.body.style.cursor;
+  prevBodyUserSelect = document.body.style.userSelect;
+  document.body.style.cursor = "row-resize";
+  document.body.style.userSelect = "none";
+  rowResizeTooltip.value = {
+    text: `行高: ${Math.round(resizeStartH)}px (${((resizeStartH * 72) / 96).toFixed(1)}pt)`,
+    x: e.clientX + 12,
+    y: e.clientY - 14,
+  };
+  window.addEventListener("pointermove", onRowResizeMove);
+  window.addEventListener("pointerup", onRowResizeEnd);
+  window.addEventListener("pointercancel", onRowResizeEnd);
+}
+
+function onRowResizeMove(e: PointerEvent) {
+  if (resizingRow.value < 0) return;
+  const delta = e.clientY - resizeStartY;
+  const nextH = Math.round(Math.max(MIN_ROW_HEIGHT, Math.min(MAX_ROW_HEIGHT, resizeStartH + delta)));
+  const sheet = activeSheet.value;
+  ensureRowHeights(sheet, Math.max(...rowResizeTargets) + 1);
+  for (const r of rowResizeTargets) {
+    if (sheet.row_heights![r] !== nextH) {
+      sheet.row_heights![r] = nextH;
+      rowResizeChanged = true;
+    }
+  }
+  rowResizeTooltip.value = {
+    text: `行高: ${nextH}px (${((nextH * 72) / 96).toFixed(1)}pt)`,
+    x: e.clientX + 12,
+    y: e.clientY - 14,
+  };
+}
+
+function onRowResizeEnd() {
+  if (resizingRow.value >= 0 && rowResizeChanged && rowResizeBeforeSheet) {
+    pushSheetUndo(activeSheetIdx.value, rowResizeBeforeSheet, cloneSheet(activeSheet.value));
+    emit("dirty");
+  }
+  resizingRow.value = -1;
+  rowResizeTargets = [];
+  rowResizeBeforeSheet = null;
+  rowResizeChanged = false;
+  rowResizeTooltip.value = null;
+  document.body.style.cursor = prevBodyCursor;
+  document.body.style.userSelect = prevBodyUserSelect;
+  window.removeEventListener("pointermove", onRowResizeMove);
+  window.removeEventListener("pointerup", onRowResizeEnd);
+  window.removeEventListener("pointercancel", onRowResizeEnd);
+}
+
+function estimateRowAutoHeight(r: number): number {
+  const sheet = activeSheet.value;
+  let maxLines = 0;
+  let maxFontPx = 12.5;
+  for (let c = 0; c < sheet.cols; c++) {
+    if (isHiddenByMerge(r, c, true)) continue;
+    const text = getDisplayValue(r, c);
+    if (!text) continue;
+    const cell = getCell(r, c);
+    const fontPx = cell?.style?.font_size ?? 12.5;
+    if (fontPx > maxFontPx) maxFontPx = fontPx;
+    const span = getMergeSpan(r, c);
+    let colW = 0;
+    const spanCols = span ? span.colSpan : 1;
+    for (let k = 0; k < spanCols && c + k < sheet.cols; k++) {
+      colW += getColWidth(c + k);
+    }
+    const usableW = Math.max(24, colW - 14);
+    const wrap = Boolean(cell?.style?.wrap_text) || text.includes("\n");
+    const paragraphs = text.split("\n");
+    let lines = 0;
+    const avgCharPx = fontPx * 0.62;
+    for (const para of paragraphs) {
+      if (!wrap) {
+        lines += 1;
+        continue;
+      }
+      let px = 0;
+      for (const ch of para) {
+        px += ch.charCodeAt(0) > 127 ? avgCharPx * 1.65 : avgCharPx;
+      }
+      lines += Math.max(1, Math.ceil(px / usableW));
+    }
+    if (span && span.rowSpan > 1) {
+      lines = Math.max(1, Math.ceil(lines / span.rowSpan));
+    }
+    if (lines > maxLines) maxLines = lines;
+  }
+  if (maxLines === 0) return 0;
+  const lineH = maxFontPx * 1.45;
+  return Math.max(DEFAULT_ROW_HEIGHT, Math.min(480, Math.round(maxLines * lineH + 10)));
+}
+
+function autoFitRows(r0: number, r1: number) {
+  const sheet = activeSheet.value;
+  const start = Math.max(0, Math.min(r0, r1));
+  const end = Math.min(sheet.rows - 1, Math.max(r0, r1));
+  if (end < start) return;
+  const prev = cloneSheet(sheet);
+  let changed = false;
+  for (let r = start; r <= end; r++) {
+    const nextH = estimateRowAutoHeight(r);
+    const curH = sheet.row_heights?.[r] ?? 0;
+    if (nextH !== curH) {
+      if (nextH > 0) ensureRowHeights(sheet, r + 1);
+      if (sheet.row_heights && r < sheet.row_heights.length) {
+        sheet.row_heights[r] = nextH;
+      }
+      changed = true;
+    }
+  }
+  if (changed) {
+    pushSheetUndo(activeSheetIdx.value, prev, cloneSheet(sheet));
+    emit("dirty");
+  }
+}
+
+function autoFitRow(r: number) {
+  autoFitRows(r, r);
+}
+
+// Header selection (whole row / whole col / whole sheet)
+function onRowHeaderMouseDown(r: number, e: MouseEvent) {
+  if (e.button !== 0) return;
+  if (editingCell.value) finishEdit(true);
+  const sheet = activeSheet.value;
+  if (e.shiftKey) {
+    selectedCol.value = 0;
+    selEndRow.value = r;
+    selEndCol.value = sheet.cols - 1;
+  } else {
+    selectedRow.value = r;
+    selectedCol.value = 0;
+    selEndRow.value = r;
+    selEndCol.value = sheet.cols - 1;
+  }
+}
+
+function onColHeaderMouseDown(c: number, e: MouseEvent) {
+  if (e.button !== 0) return;
+  if (editingCell.value) finishEdit(true);
+  const sheet = activeSheet.value;
+  if (e.shiftKey) {
+    selectedRow.value = 0;
+    selEndRow.value = sheet.rows - 1;
+    selEndCol.value = c;
+  } else {
+    selectedRow.value = 0;
+    selectedCol.value = c;
+    selEndRow.value = sheet.rows - 1;
+    selEndCol.value = c;
+  }
+}
+
+function selectAllCells() {
+  if (editingCell.value) finishEdit(true);
+  const sheet = activeSheet.value;
+  selectedRow.value = 0;
+  selectedCol.value = 0;
+  selEndRow.value = sheet.rows - 1;
+  selEndCol.value = sheet.cols - 1;
+}
+
+// Selection content / format / merge helpers
+function clearSelectionValues() {
+  applySelectionMutation((_sheet, byCoord, rect) => {
+    for (let r = rect.r0; r <= rect.r1; r++) {
+      for (let c = rect.c0; c <= rect.c1; c++) {
+        if (isHiddenByMerge(r, c, true)) continue;
+        const cur = byCoord.get(`${r}:${c}`);
+        if (cur) {
+          cur.value = "";
+          cur.formula = null;
+        }
+      }
+    }
+  });
+}
+
+function clearSelectionFormat() {
+  applySelectionMutation((_sheet, byCoord, rect) => {
+    for (let r = rect.r0; r <= rect.r1; r++) {
+      for (let c = rect.c0; c <= rect.c1; c++) {
+        if (isHiddenByMerge(r, c, true)) continue;
+        const cur = byCoord.get(`${r}:${c}`);
+        if (cur) {
+          cur.style = null;
+        }
+      }
+    }
+  });
+}
+
+const canMergeSelection = computed(() => {
+  const rect = selectionRect.value;
+  const multiCell = rect.r1 > rect.r0 || rect.c1 > rect.c0;
+  if (!multiCell) return false;
+  const span = getMergeSpan(rect.r0, rect.c0);
+  if (
+    span &&
+    rect.r0 + span.rowSpan - 1 === rect.r1 &&
+    rect.c0 + span.colSpan - 1 === rect.c1
+  ) {
+    return false;
+  }
+  return true;
+});
+
+const selectionHasMerge = computed(() => {
+  const rect = selectionRect.value;
+  return activeSheet.value.merges.some(
+    (m) => m.start_row <= rect.r1 && m.end_row >= rect.r0 && m.start_col <= rect.c1 && m.end_col >= rect.c0
+  );
+});
+
+function mergeSelection() {
+  if (!canMergeSelection.value) return;
+  const sheet = activeSheet.value;
+  if (sheet.merges.length >= 2000) {
+    emit("notice", "合并区域数量已接近上限，无法继续合并。");
+    return;
+  }
+  const rect = selectionRect.value;
+  const prev = cloneSheet(sheet);
+
+  // Drop existing merges intersecting this rectangle
+  sheet.merges = sheet.merges.filter(
+    (m) => m.end_row < rect.r0 || m.start_row > rect.r1 || m.end_col < rect.c0 || m.start_col > rect.c1
+  );
+
+  // Keep top-left value & style; if top-left empty, adopt first non-empty text inside range
+  let firstNonEmpty: CellEntry | undefined;
+  let rootEntry = sheet.cells.find((x) => x.row === rect.r0 && x.col === rect.c0);
+  for (let r = rect.r0; r <= rect.r1; r++) {
+    for (let c = rect.c0; c <= rect.c1; c++) {
+      const entry = sheet.cells.find((x) => x.row === r && x.col === c);
+      if (!firstNonEmpty && entry && (entry.value.trim() !== "" || entry.formula)) {
+        firstNonEmpty = entry;
+      }
+    }
+  }
+  if ((!rootEntry || (rootEntry.value.trim() === "" && !rootEntry.formula)) && firstNonEmpty) {
+    if (rootEntry) {
+      rootEntry.value = firstNonEmpty.value;
+      rootEntry.formula = firstNonEmpty.formula;
+      if (!rootEntry.num_fmt) rootEntry.num_fmt = firstNonEmpty.num_fmt;
+    } else {
+      sheet.cells.push({
+        row: rect.r0,
+        col: rect.c0,
+        value: firstNonEmpty.value,
+        formula: firstNonEmpty.formula,
+        style: firstNonEmpty.style ? ensureStyleObj(firstNonEmpty.style) : null,
+        num_fmt: firstNonEmpty.num_fmt ?? null,
+      });
+    }
+  }
+
+  // Clear inner covered cell contents
+  sheet.cells = sheet.cells.filter((cell) => {
+    if (
+      cell.row >= rect.r0 &&
+      cell.row <= rect.r1 &&
+      cell.col >= rect.c0 &&
+      cell.col <= rect.c1 &&
+      !(cell.row === rect.r0 && cell.col === rect.c0)
+    ) {
+      return false;
+    }
+    return true;
+  });
+
+  sheet.merges.push({
+    start_row: rect.r0,
+    start_col: rect.c0,
+    end_row: rect.r1,
+    end_col: rect.c1,
+  });
+  selectedRow.value = rect.r0;
+  selectedCol.value = rect.c0;
+  selEndRow.value = rect.r0;
+  selEndCol.value = rect.c0;
+  pushSheetUndo(activeSheetIdx.value, prev, cloneSheet(sheet));
+  emit("dirty");
+}
+
+function unmergeSelection() {
+  if (!selectionHasMerge.value) return;
+  const sheet = activeSheet.value;
+  const rect = selectionRect.value;
+  const prev = cloneSheet(sheet);
+  sheet.merges = sheet.merges.filter(
+    (m) => m.end_row < rect.r0 || m.start_row > rect.r1 || m.end_col < rect.c0 || m.start_col > rect.c1
+  );
+  pushSheetUndo(activeSheetIdx.value, prev, cloneSheet(sheet));
+  emit("dirty");
+}
+
+// Clipboard Copy / Cut / Paste
+interface InternalClipboardData {
+  tsv: string;
+  rows: number;
+  cols: number;
+  cells: Array<
+    Array<{
+      value: string;
+      formula: string | null;
+      style: CellStyle | null;
+      num_fmt: string | null;
+    }>
+  >;
+}
+const internalClipboard = ref<InternalClipboardData | null>(null);
+
+function parseTsvText(raw: string): string[][] {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = "";
+  let inQuotes = false;
+  const s = raw.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (s[i + 1] === '"') {
+          field += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+    } else if (ch === '"' && field === "") {
+      inQuotes = true;
+    } else if (ch === "\t") {
+      row.push(field);
+      field = "";
+    } else if (ch === "\n") {
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = "";
+    } else {
+      field += ch;
+    }
+  }
+  if (field !== "" || row.length > 0) {
+    row.push(field);
+    rows.push(row);
+  }
+  // Drop a single trailing empty line added by Excel copy
+  if (rows.length > 1 && rows[rows.length - 1].length === 1 && rows[rows.length - 1][0] === "") {
+    rows.pop();
+  }
+  return rows;
+}
+
+async function copySelection(isCut = false) {
+  const rect = selectionRect.value;
+  const rowsCount = rect.r1 - rect.r0 + 1;
+  const colsCount = rect.c1 - rect.c0 + 1;
+  const matrix: InternalClipboardData["cells"] = [];
+  const tsvLines: string[] = [];
+
+  for (let r = rect.r0; r <= rect.r1; r++) {
+    const rowCells: InternalClipboardData["cells"][number] = [];
+    const rowTexts: string[] = [];
+    for (let c = rect.c0; c <= rect.c1; c++) {
+      const hidden = isHiddenByMerge(r, c, true);
+      const entry = hidden ? undefined : getCell(r, c);
+      const display = hidden ? "" : getDisplayValue(r, c);
+      rowCells.push({
+        value: entry ? entry.value : "",
+        formula: entry?.formula ?? null,
+        style: entry?.style ? ensureStyleObj(entry.style) : null,
+        num_fmt: entry?.num_fmt ?? null,
+      });
+      const escaped = /[\t\n"]/.test(display)
+        ? `"${display.replace(/"/g, '""')}"`
+        : display;
+      rowTexts.push(escaped);
+    }
+    matrix.push(rowCells);
+    tsvLines.push(rowTexts.join("\t"));
+  }
+  const tsv = tsvLines.join("\n");
+  internalClipboard.value = { tsv, rows: rowsCount, cols: colsCount, cells: matrix };
+  try {
+    await navigator.clipboard.writeText(tsv);
+  } catch {
+    // WebView/browser clipboard permission denied; internal cache still works.
+  }
+  if (isCut) {
+    clearSelectionValues();
+  }
+}
+
+async function pasteAtSelection() {
+  let clipText = "";
+  try {
+    clipText = await navigator.clipboard.readText();
+  } catch {
+    clipText = internalClipboard.value?.tsv ?? "";
+  }
+  if (!clipText && !internalClipboard.value) {
+    emit("notice", "剪贴板为空，暂无可粘贴内容");
+    return;
+  }
+
+  const sheet = activeSheet.value;
+  const startR = selectedRow.value;
+  const startC = selectedCol.value;
+  const useInternal =
+    internalClipboard.value &&
+    (!clipText || clipText.replace(/\r\n/g, "\n").trimEnd() === internalClipboard.value.tsv.trimEnd());
+
+  const prev = cloneSheet(sheet);
+  const byCoord = new Map<string, CellEntry>();
+  for (const cell of sheet.cells) {
+    byCoord.set(`${cell.row}:${cell.col}`, cell);
+  }
+
+  let pastedRows = 0;
+  let pastedCols = 0;
+  let clippedNotice = false;
+
+  if (useInternal && internalClipboard.value) {
+    const clip = internalClipboard.value;
+    pastedRows = clip.rows;
+    pastedCols = clip.cols;
+    for (let dr = 0; dr < clip.rows; dr++) {
+      const r = startR + dr;
+      if (r >= sheet.rows) {
+        clippedNotice = true;
+        continue;
+      }
+      for (let dc = 0; dc < clip.cols; dc++) {
+        const c = startC + dc;
+        if (c >= sheet.cols) {
+          clippedNotice = true;
+          continue;
+        }
+        if (isHiddenByMerge(r, c, true)) continue;
+        const src = clip.cells[dr][dc];
+        const cell = getOrCreateCell(byCoord, r, c);
+        cell.value = src.value;
+        cell.formula = src.formula;
+        cell.style = src.style ? ensureStyleObj(src.style) : null;
+        cell.num_fmt = src.num_fmt;
+      }
+    }
+  } else {
+    const grid = parseTsvText(clipText);
+    pastedRows = grid.length;
+    pastedCols = grid.reduce((m, r) => Math.max(m, r.length), 0);
+    for (let dr = 0; dr < grid.length; dr++) {
+      const r = startR + dr;
+      if (r >= sheet.rows) {
+        clippedNotice = true;
+        continue;
+      }
+      for (let dc = 0; dc < grid[dr].length; dc++) {
+        const c = startC + dc;
+        if (c >= sheet.cols) {
+          clippedNotice = true;
+          continue;
+        }
+        if (isHiddenByMerge(r, c, true)) continue;
+        const raw = grid[dr][dc];
+        const cell = getOrCreateCell(byCoord, r, c);
+        if (raw.startsWith("=") && raw.length > 1) {
+          cell.formula = raw;
+          cell.value = evalSimpleFormula(raw, sheet) ?? "";
+        } else {
+          cell.formula = null;
+          cell.value = raw;
+        }
+      }
+    }
+  }
+
+  sheet.cells = Array.from(byCoord.values()).filter((cell) => {
+    if (cell.style && isDefaultStyle(cell.style)) cell.style = null;
+    return cell.value !== "" || Boolean(cell.formula) || Boolean(cell.style) || Boolean(cell.num_fmt);
+  });
+  pushSheetUndo(activeSheetIdx.value, prev, cloneSheet(sheet));
+  emit("dirty");
+  if (pastedRows > 0 && pastedCols > 0) {
+    selEndRow.value = Math.min(sheet.rows - 1, startR + pastedRows - 1);
+    selEndCol.value = Math.min(sheet.cols - 1, startC + pastedCols - 1);
+  }
+  if (clippedNotice) {
+    emit("notice", "部分超出当前工作表行列边界的数据已自动截断。");
+  }
+}
+
+// Built-in lightweight prompt modal (Row Height / Col Width / Rename Sheet)
+interface SizePromptState {
+  kind: "rowHeight" | "colWidth" | "renameSheet";
+  title: string;
+  label: string;
+  value: string;
+  targetStart: number;
+  targetEnd: number;
+}
+const sizePrompt = ref<SizePromptState | null>(null);
+const sizePromptInputEl = ref<HTMLInputElement | null>(null);
+
+function openSizePrompt(state: SizePromptState) {
+  sizePrompt.value = state;
+  nextTick(() => {
+    sizePromptInputEl.value?.focus();
+    sizePromptInputEl.value?.select();
+  });
+}
+
+function submitSizePrompt() {
+  const sp = sizePrompt.value;
+  if (!sp) return;
+  if (sp.kind === "renameSheet") {
+    if (renameSheet(sp.targetStart, sp.value)) {
+      sizePrompt.value = null;
+    }
+    return;
+  }
+  const num = Number(sp.value.trim());
+  if (!Number.isFinite(num) || num <= 0) {
+    emit("notice", "请输入大于 0 的有效像素数值");
+    return;
+  }
+  if (sp.kind === "rowHeight") {
+    setRowsHeight(sp.targetStart, sp.targetEnd, num);
+  } else {
+    setColsWidth(sp.targetStart, sp.targetEnd, num);
+  }
+  sizePrompt.value = null;
+}
+
+// Unified 4-context right-click menu
+const ctxMenu = ref<{ open: boolean; x: number; y: number; items: ContextMenuItem[] }>({
+  open: false,
+  x: 0,
+  y: 0,
+  items: [],
+});
+
+function openCtxMenu(x: number, y: number, items: ContextMenuItem[]) {
+  borderMenuOpen.value = false;
+  ctxMenu.value = { open: true, x, y, items };
+}
+
+function onCellContextMenu(r: number, c: number, e: MouseEvent) {
+  if (
+    editingCell.value &&
+    editingCell.value.row === r &&
+    editingCell.value.col === c &&
+    (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement)
+  ) {
+    return;
+  }
+  e.preventDefault();
+  if (!isCellInSelection(r, c)) {
+    selectCell(r, c, false);
+  }
+  const rect = selectionRect.value;
+  const items: ContextMenuItem[] = [
+    { id: "copy", label: "复制", shortcut: "Ctrl+C", action: () => void copySelection(false) },
+    { id: "cut", label: "剪切", shortcut: "Ctrl+X", action: () => void copySelection(true) },
+    { id: "paste", label: "粘贴", shortcut: "Ctrl+V", action: () => void pasteAtSelection() },
+    { kind: "divider" },
+    { id: "clear-val", label: "清除内容", shortcut: "Delete", action: clearSelectionValues },
+    { id: "clear-fmt", label: "清除格式", action: clearSelectionFormat },
+    {
+      id: "wrap",
+      label: "自动换行",
+      checked: Boolean(currentStyle.value.wrap_text),
+      action: toggleWrapText,
+    },
+    {
+      id: "borders-sub",
+      label: "快捷框线",
+      children: [
+        { id: "b-all", label: "所有框线", action: () => applyBorderPreset("all") },
+        { id: "b-outer", label: "外侧框线", action: () => applyBorderPreset("outer") },
+        { id: "b-thick", label: "粗外侧框线", action: () => applyBorderPreset("thick-outer") },
+        { id: "b-inner", label: "内部框线", action: () => applyBorderPreset("inner") },
+        { kind: "divider" },
+        { id: "b-none", label: "无框线", action: () => applyBorderPreset("none") },
+      ],
+    },
+    { kind: "divider" },
+    {
+      id: "merge",
+      label: "合并单元格",
+      disabled: !canMergeSelection.value,
+      action: mergeSelection,
+    },
+    {
+      id: "unmerge",
+      label: "取消合并单元格",
+      disabled: !selectionHasMerge.value,
+      action: unmergeSelection,
+    },
+    { kind: "divider" },
+    { id: "ins-row-above", label: "向上插入行", action: insertRowAbove },
+    { id: "ins-row-below", label: "向下插入行", action: insertRowBelow },
+    { id: "ins-col-left", label: "向左插入列", action: insertColLeft },
+    { id: "ins-col-right", label: "向右插入列", action: insertColRight },
+    {
+      id: "del-row",
+      label: rect.r1 > rect.r0 ? `删除第 ${rect.r0 + 1}–${rect.r1 + 1} 行` : "删除当前行",
+      danger: true,
+      action: () => deleteSelectedRows(),
+    },
+    {
+      id: "del-col",
+      label: rect.c1 > rect.c0 ? `删除 ${colLabel(rect.c0)}–${colLabel(rect.c1)} 列` : "删除当前列",
+      danger: true,
+      action: () => deleteSelectedCols(),
+    },
+  ];
+  openCtxMenu(e.clientX, e.clientY, items);
+}
+
+function onRowHeaderContextMenu(r: number, e: MouseEvent) {
+  e.preventDefault();
+  const sheet = activeSheet.value;
+  const rect = selectionRect.value;
+  const isWholeRowRange =
+    rect.c0 === 0 && rect.c1 === sheet.cols - 1 && r >= rect.r0 && r <= rect.r1;
+  if (!isWholeRowRange) {
+    selectedRow.value = r;
+    selectedCol.value = 0;
+    selEndRow.value = r;
+    selEndCol.value = sheet.cols - 1;
+  }
+  const r0 = selectionRect.value.r0;
+  const r1 = selectionRect.value.r1;
+  const rowText = r0 === r1 ? `第 ${r0 + 1} 行` : `第 ${r0 + 1}–${r1 + 1} 行`;
+
+  const items: ContextMenuItem[] = [
+    { id: "rh-ins-above", label: "在上方插入行", action: () => insertRowAt(r0) },
+    { id: "rh-ins-below", label: "在下方插入行", action: () => insertRowAt(r1 + 1) },
+    {
+      id: "rh-del",
+      label: `删除${rowText}`,
+      danger: true,
+      action: () => deleteSelectedRows(r0, r1),
+    },
+    { kind: "divider" },
+    {
+      id: "rh-set",
+      label: "行高...",
+      action: () =>
+        openSizePrompt({
+          kind: "rowHeight",
+          title: `设置${rowText}行高`,
+          label: "行高（像素 px，范围 18–600）：",
+          value: String(Math.round(getRowHeight(r0))),
+          targetStart: r0,
+          targetEnd: r1,
+        }),
+    },
+    { id: "rh-autofit", label: "自适应行高", action: () => autoFitRows(r0, r1) },
+    { id: "rh-reset", label: "恢复默认行高 (24px)", action: () => setRowsHeight(r0, r1, 0) },
+    { kind: "divider" },
+    { id: "rh-clear", label: `清空${rowText}内容`, action: clearSelectionValues },
+  ];
+  openCtxMenu(e.clientX, e.clientY, items);
+}
+
+function onColHeaderContextMenu(c: number, e: MouseEvent) {
+  e.preventDefault();
+  const sheet = activeSheet.value;
+  const rect = selectionRect.value;
+  const isWholeColRange =
+    rect.r0 === 0 && rect.r1 === sheet.rows - 1 && c >= rect.c0 && c <= rect.c1;
+  if (!isWholeColRange) {
+    selectedRow.value = 0;
+    selectedCol.value = c;
+    selEndRow.value = sheet.rows - 1;
+    selEndCol.value = c;
+  }
+  const c0 = selectionRect.value.c0;
+  const c1 = selectionRect.value.c1;
+  const colText = c0 === c1 ? `${colLabel(c0)} 列` : `${colLabel(c0)}–${colLabel(c1)} 列`;
+
+  const items: ContextMenuItem[] = [
+    { id: "ch-ins-left", label: "在左侧插入列", action: () => insertColAt(c0) },
+    { id: "ch-ins-right", label: "在右侧插入列", action: () => insertColAt(c1 + 1) },
+    {
+      id: "ch-del",
+      label: `删除 ${colText}`,
+      danger: true,
+      action: () => deleteSelectedCols(c0, c1),
+    },
+    { kind: "divider" },
+    {
+      id: "ch-set",
+      label: "列宽...",
+      action: () =>
+        openSizePrompt({
+          kind: "colWidth",
+          title: `设置 ${colText}列宽`,
+          label: "列宽（像素 px，范围 48–800）：",
+          value: String(Math.round(getColWidth(c0))),
+          targetStart: c0,
+          targetEnd: c1,
+        }),
+    },
+    {
+      id: "ch-autofit",
+      label: "自适应列宽",
+      action: () => {
+        for (let k = c0; k <= c1; k++) autoFitColumn(k);
+      },
+    },
+    { id: "ch-reset", label: "恢复默认列宽 (108px)", action: () => setColsWidth(c0, c1, 0) },
+    { kind: "divider" },
+    { id: "ch-clear", label: `清空 ${colText}内容`, action: clearSelectionValues },
+  ];
+  openCtxMenu(e.clientX, e.clientY, items);
+}
+
+function onSheetTabContextMenu(idx: number, e: MouseEvent) {
+  e.preventDefault();
+  const isCsv = props.data.format === "csv";
+  const sh = props.data.sheets[idx];
+  if (!sh) return;
+  const items: ContextMenuItem[] = [
+    { id: "sh-add", label: "新增工作表", disabled: isCsv, action: addSheet },
+    {
+      id: "sh-rename",
+      label: "重命名...",
+      disabled: isCsv,
+      action: () =>
+        openSizePrompt({
+          kind: "renameSheet",
+          title: "重命名工作表",
+          label: "工作表名称（最多 31 个字符）：",
+          value: sh.name,
+          targetStart: idx,
+          targetEnd: idx,
+        }),
+    },
+    {
+      id: "sh-dup",
+      label: "复制工作表",
+      disabled: isCsv,
+      action: () => duplicateSheet(idx),
+    },
+    { kind: "divider" },
+    {
+      id: "sh-del",
+      label: "删除工作表",
+      danger: true,
+      disabled: isCsv || props.data.sheets.length <= 1,
+      action: () => deleteSheet(idx),
+    },
+  ];
+  openCtxMenu(e.clientX, e.clientY, items);
+}
 
 function ensureColWidths(sheet: SheetData) {
   while (sheet.col_widths.length < sheet.cols) {
@@ -1661,10 +2684,14 @@ onBeforeUnmount(() => {
   if (resizingCol.value >= 0) {
     onResizeEnd();
   }
+  if (resizingRow.value >= 0) {
+    onRowResizeEnd();
+  }
 });
 
 function finishPendingEdit() {
   if (resizingCol.value >= 0) onResizeEnd();
+  if (resizingRow.value >= 0) onRowResizeEnd();
   if (editingCell.value) finishEdit(true);
   // Formula-bar typing is a pending edit too; saving/printing/closing
   // without committing it would silently lose it.
@@ -1688,6 +2715,10 @@ function getPrintPreviewData(): ExcelPrintPreviewPayload {
   const colWidths: number[] = [];
   for (let c = 0; c < cols; c++) {
     colWidths.push(sheet.col_widths[c] ?? 108);
+  }
+  const rowHeights: number[] = [];
+  for (let r = 0; r < rows; r++) {
+    rowHeights.push(sheet.row_heights?.[r] ?? 0);
   }
   const cells: ExcelPrintCell[][] = [];
   for (let r = 0; r < rows; r++) {
@@ -1713,6 +2744,7 @@ function getPrintPreviewData(): ExcelPrintPreviewPayload {
     totalRows: b.rows,
     truncatedPreview,
     colWidths,
+    rowHeights,
     cells,
   };
 }
@@ -2003,20 +3035,23 @@ function cellInlineStyle(r: number, c: number, forPrint = false) {
         </colgroup>
         <thead>
           <tr>
-            <th class="corner-header"></th>
+            <th class="corner-header" title="全选当前工作表" @mousedown="selectAllCells" @contextmenu.prevent></th>
             <th
               v-for="c in visibleColIndices"
               :key="c"
               class="col-header"
               :class="{ selected: c >= selectionRect.c0 && c <= selectionRect.c1 }"
               :style="{ width: `${getColWidth(c)}px` }"
+              @mousedown="onColHeaderMouseDown(c, $event)"
+              @contextmenu="onColHeaderContextMenu(c, $event)"
             >
               <span>{{ colLabel(c) }}</span>
               <span
                 class="col-resizer"
                 :class="{ resizing: resizingCol === c }"
                 title="拖动调整列宽，双击自适应"
-                @pointerdown="startResize(c, $event)"
+                @pointerdown.stop="startResize(c, $event)"
+                @mousedown.stop
                 @dblclick.stop="autoFitColumn(c)"
               ></span>
             </th>
@@ -2027,8 +3062,18 @@ function cellInlineStyle(r: number, c: number, forPrint = false) {
             <th
               class="row-header"
               :class="{ selected: r >= selectionRect.r0 && r <= selectionRect.r1 }"
+              @mousedown="onRowHeaderMouseDown(r, $event)"
+              @contextmenu="onRowHeaderContextMenu(r, $event)"
             >
-              {{ r + 1 }}
+              <span>{{ r + 1 }}</span>
+              <span
+                class="row-resizer"
+                :class="{ resizing: resizingRow === r }"
+                title="拖动调整行高，双击自适应"
+                @pointerdown.stop="startRowResize(r, $event)"
+                @mousedown.stop
+                @dblclick.stop="autoFitRow(r)"
+              ></span>
             </th>
             <template v-for="c in visibleColIndices" :key="c">
               <td
@@ -2046,6 +3091,7 @@ function cellInlineStyle(r: number, c: number, forPrint = false) {
                 :style="cellInlineStyle(r, c, false)"
                 @mousedown="onCellMouseDown(r, c, $event)"
                 @mouseenter="onCellMouseEnter(r, c)"
+                @contextmenu="onCellContextMenu(r, c, $event)"
                 @dblclick="startEdit(r, c)"
               >
                 <template v-if="editingCell?.row === r && editingCell?.col === c">
@@ -2221,6 +3267,7 @@ function cellInlineStyle(r: number, c: number, forPrint = false) {
           :aria-selected="idx === activeSheetIdx"
           role="tab"
           @click="switchSheet(idx)"
+          @contextmenu="onSheetTabContextMenu(idx, $event)"
         >
           {{ sh.name }}
         </button>
@@ -2240,6 +3287,58 @@ function cellInlineStyle(r: number, c: number, forPrint = false) {
         <button class="btn btn-xs" :disabled="currentPage >= totalPages - 1" @click="currentPage++">下一页</button>
       </div>
     </div>
+
+    <!-- Live row height drag tooltip -->
+    <Teleport to="body">
+      <div
+        v-if="rowResizeTooltip"
+        class="row-resize-tooltip no-print"
+        :style="{ left: `${rowResizeTooltip.x}px`, top: `${rowResizeTooltip.y}px` }"
+      >
+        {{ rowResizeTooltip.text }}
+      </div>
+    </Teleport>
+
+    <!-- Row Height / Col Width / Sheet Rename prompt modal -->
+    <Teleport to="body">
+      <div
+        v-if="sizePrompt"
+        class="size-modal-backdrop no-print"
+        @click.self="sizePrompt = null"
+      >
+        <div class="size-modal-card" role="dialog" aria-modal="true" :aria-label="sizePrompt.title">
+          <div class="size-modal-title">{{ sizePrompt.title }}</div>
+          <label class="size-modal-label">
+            <span>{{ sizePrompt.label }}</span>
+            <input
+              ref="sizePromptInputEl"
+              v-model="sizePrompt.value"
+              class="size-modal-input"
+              @keydown.enter.prevent="submitSizePrompt"
+              @keydown.esc.prevent="sizePrompt = null"
+            />
+          </label>
+          <div
+            v-if="sizePrompt.kind === 'rowHeight' && Number(sizePrompt.value) > 0"
+            class="size-modal-hint"
+          >
+            约合 Excel 行高 {{ ((Number(sizePrompt.value) * 72) / 96).toFixed(1) }} pt
+          </div>
+          <div class="size-modal-actions">
+            <button class="btn btn-outline btn-xs" @click="sizePrompt = null">取消</button>
+            <button class="btn btn-primary btn-xs" @click="submitSizePrompt">确定</button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
+
+    <ContextMenu
+      :open="ctxMenu.open"
+      :x="ctxMenu.x"
+      :y="ctxMenu.y"
+      :items="ctxMenu.items"
+      @close="ctxMenu.open = false"
+    />
   </div>
 </template>
 
@@ -2453,22 +3552,55 @@ function cellInlineStyle(r: number, c: number, forPrint = false) {
   background: var(--accent-excel);
 }
 
+.excel-grid tbody tr {
+  height: 24px;
+}
+
 .row-header {
   position: sticky;
   left: 0;
   z-index: 2;
   text-align: center;
-  height: 24px;
+  padding: 0;
+  overflow: visible;
   background: #f8fafc;
   border-right: 1px solid #cbd5e1;
   border-bottom: 1px solid #e2e8f0;
+  cursor: pointer;
+}
+
+.row-resizer {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -4px;
+  height: 9px;
+  cursor: row-resize;
+  z-index: 6;
+  touch-action: none;
+}
+
+.row-resizer::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 50%;
+  width: 100%;
+  height: 2px;
+  transform: translateY(-50%);
+  background: transparent;
+  transition: background var(--transition-fast);
+}
+
+.row-resizer:hover::after,
+.row-resizer.resizing::after {
+  background: var(--accent-excel);
 }
 
 .grid-cell {
   border-right: 1px solid #e2e8f0;
   border-bottom: 1px solid #e2e8f0;
   padding: 2px 6px;
-  height: 24px;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -2476,6 +3608,79 @@ function cellInlineStyle(r: number, c: number, forPrint = false) {
   position: relative;
   background: #ffffff;
   user-select: none;
+}
+
+.row-resize-tooltip {
+  position: fixed;
+  z-index: 450;
+  padding: 3px 8px;
+  border-radius: 4px;
+  background: #0f172a;
+  color: #ffffff;
+  font-size: 11.5px;
+  font-family: var(--font-mono);
+  pointer-events: none;
+  box-shadow: var(--shadow-md);
+}
+
+.size-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 440;
+  background: rgba(15, 23, 42, 0.3);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.size-modal-card {
+  width: 300px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.size-modal-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.size-modal-label {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.size-modal-input {
+  height: 30px;
+  padding: 0 9px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  outline: none;
+}
+
+.size-modal-input:focus {
+  border-color: var(--accent-excel);
+}
+
+.size-modal-hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.size-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
 }
 
 .excel-grid.hide-gridlines .grid-cell {

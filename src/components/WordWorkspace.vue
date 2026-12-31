@@ -19,6 +19,7 @@ import {
 } from "lucide-vue-next";
 import type { DocxBlock, WordDocumentData } from "../api/office";
 import type { PrintPreviewPayload } from "../utils/printLayout";
+import ContextMenu, { type ContextMenuItem } from "./ContextMenu.vue";
 
 const props = defineProps<{
   data: WordDocumentData;
@@ -29,6 +30,7 @@ const emit = defineEmits<{
   (e: "update-stats", stats: string): void;
   (e: "apply-patch", updates: { id: number; text: string }[]): void;
   (e: "notice", text: string): void;
+  (e: "request-print"): void;
 }>();
 
 const hasPreview = computed(() => Boolean(props.data.docx_base64));
@@ -1008,6 +1010,140 @@ function applyPrintPageFilter(selectedPages: Set<number> | null) {
   });
 }
 
+const wordCtxMenu = ref<{ open: boolean; x: number; y: number; items: ContextMenuItem[] }>({
+  open: false,
+  x: 0,
+  y: 0,
+  items: [],
+});
+
+async function copyWordText(text: string) {
+  try {
+    await navigator.clipboard.writeText(text);
+    emit("notice", "已复制到剪贴板");
+  } catch {
+    emit("notice", "无法写入系统剪贴板");
+  }
+}
+
+function onWordContextMenu(e: MouseEvent) {
+  const target = e.target as HTMLElement | null;
+  if (target?.closest("input, textarea, [contenteditable='true']")) {
+    return;
+  }
+  e.preventDefault();
+
+  const blockEl = target?.closest("[data-block-id]") as HTMLElement | null;
+  const blockIdAttr = blockEl?.getAttribute("data-block-id");
+  const blockId = blockIdAttr !== null && blockIdAttr !== undefined ? Number(blockIdAttr) : null;
+  const targetBlock =
+    blockId !== null && Number.isFinite(blockId)
+      ? draftBlocks.value.find((b) => b.id === blockId) || null
+      : null;
+
+  const selectedText = (window.getSelection()?.toString() || "").trim();
+  const items: ContextMenuItem[] = [];
+
+  if (isSafeEdit.value && hasPreview.value && viewMode.value === "integrated" && targetBlock && blockEl) {
+    items.push({
+      id: "word-inline-edit",
+      label: "原地改字",
+      action: () => openInlineEdit(targetBlock.id, blockEl),
+    });
+  }
+
+  if (selectedText) {
+    items.push({
+      id: "word-copy-sel",
+      label: "复制选中文字",
+      shortcut: "Ctrl+C",
+      action: () => void copyWordText(selectedText),
+    });
+  } else if (targetBlock && targetBlock.text.trim()) {
+    items.push({
+      id: "word-copy-para",
+      label: "复制本段文本",
+      action: () => void copyWordText(targetBlock.text),
+    });
+  }
+
+  if (isSafeEdit.value && targetBlock && isBlockModified(targetBlock)) {
+    items.push({
+      id: "word-revert-para",
+      label: "撤销本段修改",
+      action: () => resetBlock(targetBlock),
+    });
+  }
+
+  if (!isSafeEdit.value) {
+    items.push({
+      id: "word-add-para",
+      label: "添加新段落",
+      action: () => addFreeBlock(false),
+    });
+  }
+
+  if (items.length > 0) {
+    items.push({ kind: "divider" });
+  }
+
+  items.push(
+    {
+      id: "word-find",
+      label: "在文档中查找",
+      shortcut: "Ctrl+F",
+      action: () => {
+        if (selectedText) navSearchQuery.value = selectedText.slice(0, 60);
+        openNavSearch();
+      },
+    },
+    {
+      id: "word-nav-toggle",
+      label: "显示左侧导航视图",
+      checked: navOpen.value,
+      action: () => {
+        navOpen.value = !navOpen.value;
+      },
+    },
+    {
+      id: "word-zoom-sub",
+      label: `页面缩放 (${zoom.value}%)`,
+      children: [
+        {
+          id: "word-zoom-in",
+          label: "放大 +10%",
+          action: () => {
+            zoom.value = Math.min(180, zoom.value + 10);
+          },
+        },
+        {
+          id: "word-zoom-out",
+          label: "缩小 -10%",
+          action: () => {
+            zoom.value = Math.max(60, zoom.value - 10);
+          },
+        },
+        {
+          id: "word-zoom-reset",
+          label: "恢复默认 (100%)",
+          action: () => {
+            zoom.value = 100;
+          },
+        },
+      ],
+    },
+    { kind: "divider" },
+    {
+      id: "word-print",
+      label: "打印预览...",
+      shortcut: "Ctrl+P",
+      action: () => emit("request-print"),
+    }
+  );
+
+  wordCtxMenu.value = { open: true, x: e.clientX, y: e.clientY, items };
+}
+
 defineExpose({
   getPendingUpdates,
   getFreeformBlocks,
@@ -1297,6 +1433,7 @@ defineExpose({
           class="word-preview-scroll"
           :class="{ 'print-suppressed': printUsesDraft }"
           @click="onPreviewClick"
+          @contextmenu="onWordContextMenu"
           @scroll="onWorkspaceScroll"
         >
           <div v-if="renderError" class="render-error no-print">
@@ -1379,6 +1516,7 @@ defineExpose({
           v-if="isSafeEdit && viewMode === 'list'"
           ref="blocksScrollEl"
           class="word-blocks-scroll no-print"
+          @contextmenu="onWordContextMenu"
           @scroll="onWorkspaceScroll"
         >
           <div class="blocks-container">
@@ -1390,6 +1528,7 @@ defineExpose({
               v-for="b in visibleBlocks"
               :key="b.id"
               :ref="(el) => setListCardRef(b.id, el)"
+              :data-block-id="b.id"
               class="block-card"
               :class="{
                 modified: isBlockModified(b),
@@ -1439,6 +1578,7 @@ defineExpose({
           v-if="!isSafeEdit"
           ref="freeScrollEl"
           class="word-preview-scroll print-suppressed"
+          @contextmenu="onWordContextMenu"
           @scroll="onWorkspaceScroll"
         >
           <div class="word-paper-editor">
@@ -1488,6 +1628,14 @@ defineExpose({
         </div>
       </div>
     </div>
+
+    <ContextMenu
+      :open="wordCtxMenu.open"
+      :x="wordCtxMenu.x"
+      :y="wordCtxMenu.y"
+      :items="wordCtxMenu.items"
+      @close="wordCtxMenu.open = false"
+    />
   </div>
 </template>
 

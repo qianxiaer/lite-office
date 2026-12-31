@@ -16,6 +16,7 @@ export interface ExcelPrintPreviewPayload {
   totalRows: number;
   truncatedPreview: boolean;
   colWidths: number[];
+  rowHeights?: number[];
   cells: ExcelPrintCell[][];
 }
 

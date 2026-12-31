@@ -31,6 +31,8 @@ const emit = defineEmits<{
   (e: "update-table-cell", index: number, row: number, col: number, value: string): void;
   (e: "commit-table-cell", index: number): void;
   (e: "stage-background-click", ev: MouseEvent): void;
+  (e: "shape-contextmenu", index: number, ev: MouseEvent): void;
+  (e: "stage-contextmenu", ev: MouseEvent): void;
 }>();
 
 const RESIZE_HANDLES: ResizeHandle[] = ["nw", "n", "ne", "e", "se", "s", "sw", "w"];
@@ -227,6 +229,7 @@ function onTextareaKeydown(sIdx: number, e: KeyboardEvent) {
       background: slide.background_color || '#ffffff',
     }"
     @click="interactive && emit('stage-background-click', $event)"
+    @contextmenu="emit('stage-contextmenu', $event)"
   >
     <div
       v-for="(shape, sIdx) in slide.shapes"
@@ -241,6 +244,7 @@ function onTextareaKeydown(sIdx: number, e: KeyboardEvent) {
       @mousedown="interactive && emit('start-drag', sIdx, $event)"
       @click.stop="interactive && emit('select-shape', sIdx)"
       @dblclick.stop="interactive && shape.kind === 'text' && emit('enter-text-edit', sIdx)"
+      @contextmenu.stop="emit('shape-contextmenu', sIdx, $event)"
     >
       <img
         v-if="shape.kind === 'image' && shape.image_data_uri"

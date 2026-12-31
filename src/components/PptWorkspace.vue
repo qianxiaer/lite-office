@@ -50,6 +50,7 @@ import {
 import { parsePageRange, type PptPrintPreviewPayload } from "../utils/printLayout";
 import PptSlideRenderer, { type ResizeHandle } from "./PptSlideRenderer.vue";
 import PptSlideshowOverlay from "./PptSlideshowOverlay.vue";
+import ContextMenu, { type ContextMenuItem } from "./ContextMenu.vue";
 
 const props = defineProps<{
   data: PptDocumentData;
@@ -60,6 +61,7 @@ const emit = defineEmits<{
   (e: "dirty", dirty: boolean): void;
   (e: "update-stats", stats: string): void;
   (e: "notice", text: string): void;
+  (e: "request-print"): void;
 }>();
 
 type LayoutKind = "cover" | "title_body" | "two_col" | "blank";
@@ -1389,17 +1391,12 @@ function onKeydown(e: KeyboardEvent) {
   }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c" && selectedShape.value) {
     e.preventDefault();
-    clipboardShape.value = cloneShape(selectedShape.value);
+    copySelectedShape();
     return;
   }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "v" && clipboardShape.value && currentSlide.value) {
     e.preventDefault();
-    pushHistorySnapshot();
-    const pasted = cloneShape(clipboardShape.value);
-    pasted.x = Math.min(pasted.x + 0.03, 0.9);
-    pasted.y = Math.min(pasted.y + 0.03, 0.9);
-    currentSlide.value.shapes.push(pasted);
-    selectedShapeIdx.value = currentSlide.value.shapes.length - 1;
+    pasteCopiedShape();
     return;
   }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "d" && selectedShape.value) {
@@ -1443,6 +1440,239 @@ function onStageBackgroundClick() {
   layoutMenuOpen.value = false;
   shapeMenuOpen.value = false;
   tablePickerOpen.value = false;
+}
+
+function copySelectedShape() {
+  if (!selectedShape.value) return;
+  clipboardShape.value = cloneShape(selectedShape.value);
+}
+
+function pasteCopiedShape() {
+  if (!clipboardShape.value || !currentSlide.value || mode.value !== "edit") return;
+  commitPendingTextEdit();
+  pushHistorySnapshot();
+  const pasted = cloneShape(clipboardShape.value);
+  pasted.x = Math.min(pasted.x + 0.03, 0.9);
+  pasted.y = Math.min(pasted.y + 0.03, 0.9);
+  currentSlide.value.shapes.push(pasted);
+  selectedShapeIdx.value = currentSlide.value.shapes.length - 1;
+  editingShapeIdx.value = null;
+}
+
+const pptCtxMenu = ref<{ open: boolean; x: number; y: number; items: ContextMenuItem[] }>({
+  open: false,
+  x: 0,
+  y: 0,
+  items: [],
+});
+
+function onThumbContextMenu(idx: number, e: MouseEvent) {
+  e.preventDefault();
+  goTo(idx);
+  const canEdit = mode.value === "edit";
+  const items: ContextMenuItem[] = [
+    {
+      id: "ppt-show-cur",
+      label: "从当前页开始放映",
+      shortcut: "Shift+F5",
+      action: () => startSlideshow(true),
+    },
+    { kind: "divider" },
+    {
+      id: "ppt-add-slide-sub",
+      label: "新建幻灯片",
+      disabled: !canEdit,
+      children: [
+        { id: "ppt-new-tb", label: "标题与正文", action: () => addSlideWithLayout("title_body") },
+        { id: "ppt-new-cov", label: "封面页", action: () => addSlideWithLayout("cover") },
+        { id: "ppt-new-two", label: "两栏对比", action: () => addSlideWithLayout("two_col") },
+        { id: "ppt-new-blk", label: "空白页", action: () => addSlideWithLayout("blank") },
+      ],
+    },
+    {
+      id: "ppt-dup-slide",
+      label: "复制当前页",
+      disabled: !canEdit,
+      action: () => duplicateSlide(idx),
+    },
+    {
+      id: "ppt-move-up",
+      label: "上移一页",
+      disabled: !canEdit || idx === 0,
+      action: () => moveSlide(idx, idx - 1),
+    },
+    {
+      id: "ppt-move-down",
+      label: "下移一页",
+      disabled: !canEdit || idx >= draftSlides.value.length - 1,
+      action: () => moveSlide(idx, idx + 1),
+    },
+    { kind: "divider" },
+    {
+      id: "ppt-del-slide",
+      label: "删除当前页",
+      danger: true,
+      disabled: !canEdit || draftSlides.value.length <= 1,
+      action: () => deleteSlide(idx),
+    },
+  ];
+  pptCtxMenu.value = { open: true, x: e.clientX, y: e.clientY, items };
+}
+
+function onShapeContextMenu(idx: number, e: MouseEvent) {
+  const target = e.target as HTMLElement | null;
+  if (editingShapeIdx.value === idx && target?.closest("textarea, input")) {
+    return;
+  }
+  e.preventDefault();
+  if (mode.value !== "edit") {
+    onStageContextMenu(e);
+    return;
+  }
+  commitPendingTextEdit();
+  selectedShapeIdx.value = idx;
+  const shape = currentSlide.value?.shapes[idx];
+  if (!shape) return;
+
+  const items: ContextMenuItem[] = [];
+  if (shape.kind === "text") {
+    items.push({
+      id: "ppt-shape-edit-txt",
+      label: "编辑文字",
+      action: () => enterTextEdit(idx),
+    });
+  }
+  items.push(
+    {
+      id: "ppt-shape-copy",
+      label: "复制元素",
+      shortcut: "Ctrl+C",
+      action: copySelectedShape,
+    },
+    {
+      id: "ppt-shape-dup",
+      label: "原地再制",
+      shortcut: "Ctrl+D",
+      action: duplicateSelectedShape,
+    },
+    {
+      id: "ppt-shape-paste",
+      label: "粘贴元素",
+      shortcut: "Ctrl+V",
+      disabled: !clipboardShape.value,
+      action: pasteCopiedShape,
+    },
+    { kind: "divider" },
+    {
+      id: "ppt-shape-order-sub",
+      label: "排列层级",
+      children: [
+        { id: "ppt-ord-front", label: "置于顶层", action: () => reorderSelectedShape("front") },
+        { id: "ppt-ord-up", label: "上移一层", action: () => reorderSelectedShape("up") },
+        { id: "ppt-ord-down", label: "下移一层", action: () => reorderSelectedShape("down") },
+        { id: "ppt-ord-back", label: "置于底层", action: () => reorderSelectedShape("back") },
+      ],
+    },
+    { kind: "divider" },
+    {
+      id: "ppt-shape-del",
+      label: "删除元素",
+      shortcut: "Delete",
+      danger: true,
+      action: deleteSelectedShape,
+    }
+  );
+  pptCtxMenu.value = { open: true, x: e.clientX, y: e.clientY, items };
+}
+
+function onStageContextMenu(e: MouseEvent) {
+  const target = e.target as HTMLElement | null;
+  if (target?.closest("textarea, input")) return;
+  e.preventDefault();
+
+  if (mode.value === "view") {
+    const items: ContextMenuItem[] = [
+      {
+        id: "ppt-v-prev",
+        label: "上一页",
+        disabled: current.value <= 0,
+        action: () => goTo(current.value - 1),
+      },
+      {
+        id: "ppt-v-next",
+        label: "下一页",
+        disabled: current.value >= draftSlides.value.length - 1,
+        action: () => goTo(current.value + 1),
+      },
+      { kind: "divider" },
+      {
+        id: "ppt-v-show",
+        label: "从当前页开始放映",
+        shortcut: "Shift+F5",
+        action: () => startSlideshow(true),
+      },
+      {
+        id: "ppt-v-edit",
+        label: "切换到编辑模式",
+        action: () => switchMode("edit"),
+      },
+      { kind: "divider" },
+      {
+        id: "ppt-v-print",
+        label: "打印预览...",
+        shortcut: "Ctrl+P",
+        action: () => emit("request-print"),
+      },
+    ];
+    pptCtxMenu.value = { open: true, x: e.clientX, y: e.clientY, items };
+    return;
+  }
+
+  selectedShapeIdx.value = null;
+  const items: ContextMenuItem[] = [
+    {
+      id: "ppt-e-paste",
+      label: "粘贴元素",
+      shortcut: "Ctrl+V",
+      disabled: !clipboardShape.value,
+      action: pasteCopiedShape,
+    },
+    {
+      id: "ppt-e-insert-sub",
+      label: "插入元素",
+      children: [
+        { id: "ppt-ins-text", label: "文本框", action: insertTextBox },
+        { id: "ppt-ins-rect", label: "矩形", action: () => insertGeometry("rect") },
+        { id: "ppt-ins-rrect", label: "圆角矩形", action: () => insertGeometry("roundRect") },
+        { id: "ppt-ins-oval", label: "圆形 / 椭圆", action: () => insertGeometry("ellipse") },
+        { kind: "divider" },
+        { id: "ppt-ins-img", label: "图片...", action: () => void handleInsertImage() },
+        {
+          id: "ppt-ins-tbl",
+          label: "表格 (3×3)",
+          action: () => {
+            tableRowsPick.value = 3;
+            tableColsPick.value = 3;
+            insertTableConfirm();
+          },
+        },
+      ],
+    },
+    { kind: "divider" },
+    {
+      id: "ppt-e-show",
+      label: "从当前页开始放映",
+      shortcut: "Shift+F5",
+      action: () => startSlideshow(true),
+    },
+    {
+      id: "ppt-e-print",
+      label: "打印预览...",
+      shortcut: "Ctrl+P",
+      action: () => emit("request-print"),
+    },
+  ];
+  pptCtxMenu.value = { open: true, x: e.clientX, y: e.clientY, items };
 }
 
 function getSavePayload() {
@@ -1948,6 +2178,7 @@ defineExpose({
           }"
           :draggable="mode === 'edit'"
           @click="goTo(idx)"
+          @contextmenu="onThumbContextMenu(idx, $event)"
           @dragstart="onThumbDragStart(idx, $event)"
           @dragover="onThumbDragOver(idx, $event)"
           @drop="onThumbDrop(idx, $event)"
@@ -2009,7 +2240,12 @@ defineExpose({
 
       <!-- Center stage + speaker notes -->
       <div class="ppt-main-col screen-only">
-        <div ref="stageScrollEl" class="ppt-stage-wrap" @click="mode === 'edit' && onStageBackgroundClick()">
+        <div
+          ref="stageScrollEl"
+          class="ppt-stage-wrap"
+          @click="mode === 'edit' && onStageBackgroundClick()"
+          @contextmenu.self="onStageContextMenu"
+        >
           <div
             ref="stageFrameEl"
             class="ppt-slide-frame"
@@ -2035,6 +2271,8 @@ defineExpose({
               @update-table-cell="updateTableCell"
               @commit-table-cell="commitPendingTextEdit"
               @stage-background-click="onStageBackgroundClick"
+              @shape-contextmenu="onShapeContextMenu"
+              @stage-contextmenu="onStageContextMenu"
             />
           </div>
 
@@ -2122,6 +2360,14 @@ defineExpose({
         </div>
       </div>
     </div>
+
+    <ContextMenu
+      :open="pptCtxMenu.open"
+      :x="pptCtxMenu.x"
+      :y="pptCtxMenu.y"
+      :items="pptCtxMenu.items"
+      @close="pptCtxMenu.open = false"
+    />
   </div>
 </template>
 
