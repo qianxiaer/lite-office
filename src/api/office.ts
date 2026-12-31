@@ -146,6 +146,18 @@ export interface WordDocumentData {
   warnings?: string[];
 }
 
+export interface InsertDocxBlock {
+  text: string;
+  heading_level?: number | null;
+  font_family?: string | null;
+  font_size?: number | null;
+  bold?: boolean | null;
+  italic?: boolean | null;
+  underline?: boolean | null;
+  color?: string | null;
+  align?: "left" | "center" | "right" | "justify" | null;
+}
+
 export interface PatchBlockUpdate {
   id: number;
   text: string;
@@ -156,6 +168,9 @@ export interface PatchBlockUpdate {
   underline?: boolean | null;
   color?: string | null;
   align?: "left" | "center" | "right" | "justify" | null;
+  heading_level?: number | null;
+  delete?: boolean;
+  insert_after?: InsertDocxBlock[];
 }
 
 export interface CreateDocxBlock {

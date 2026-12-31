@@ -32,6 +32,7 @@ import {
 import type {
   CreateDocxBlock,
   DocxBlock,
+  InsertDocxBlock,
   PatchBlockUpdate,
   WordDocumentData,
 } from "../api/office";
@@ -63,11 +64,13 @@ interface WordBlockStyleOverride {
   underline?: boolean;
   color?: string;
   align?: WordAlign;
+  heading_level?: number;
 }
 
 interface WordHistoryEntry {
   blocks: DocxBlock[];
   overrides: Record<number, WordBlockStyleOverride>;
+  insertedAnchorMap: Record<number, number>;
   activeBlockId: number | null;
 }
 
@@ -136,6 +139,9 @@ const renderError = ref<string | null>(null);
 const draftBlocks = ref<DocxBlock[]>([]);
 const originalMap = ref<Map<number, string>>(new Map());
 const originalStyleMap = ref<Map<number, string>>(new Map());
+const originalOutlineMap = ref<Map<number, number | null>>(new Map());
+const insertedAnchorMap = ref<Record<number, number>>({});
+let nextInsertedBlockId = -1;
 
 // Navigation pane state
 const navOpen = ref(false);
@@ -149,6 +155,7 @@ const searchRenderLimit = ref(300);
 // Active paragraph selection & direct DOM editing (no blocking overlay)
 const activeBlockId = ref<number | null>(null);
 const mappedBlockIds = ref<Set<number>>(new Set());
+const originalDomMap = new Map<number, HTMLElement>();
 const blockDomMap = new Map<number, HTMLElement>();
 const listCardRefs = new Map<number, HTMLElement>();
 const freeRowRefs = new Map<number, HTMLElement>();
@@ -157,6 +164,10 @@ const freeRowRefs = new Map<number, HTMLElement>();
 let activeEditableEl: HTMLElement | null = null;
 let activeEditableBlockEl: HTMLElement | null = null;
 let activeEditableBlockId: number | null = null;
+let suppressFreeNewlineBlockId: number | null = null;
+let suppressFreeNewlineAt = 0;
+let suppressDomNewlineBlockId: number | null = null;
+let suppressDomNewlineAt = 0;
 
 // 50-step Undo/Redo stack
 const undoStack = ref<WordHistoryEntry[]>([]);
@@ -201,7 +212,8 @@ function hasAnyStyleOverride(ov: WordBlockStyleOverride | undefined): boolean {
       ov.italic !== undefined ||
       ov.underline !== undefined ||
       ov.color ||
-      ov.align
+      ov.align ||
+      ov.heading_level !== undefined
   );
 }
 
@@ -209,6 +221,7 @@ function captureHistorySnapshot(): WordHistoryEntry {
   return {
     blocks: draftBlocks.value.map((b) => ({ ...b })),
     overrides: cloneOverrides(blockStyleOverrides.value),
+    insertedAnchorMap: { ...insertedAnchorMap.value },
     activeBlockId: activeBlockId.value,
   };
 }
@@ -254,15 +267,10 @@ function applyHistoryEntry(entry: WordHistoryEntry) {
   deactivateDomEditing(false);
   draftBlocks.value = entry.blocks.map((b) => ({ ...b }));
   blockStyleOverrides.value = cloneOverrides(entry.overrides);
+  insertedAnchorMap.value = { ...(entry.insertedAnchorMap || {}) };
   activeBlockId.value = entry.activeBlockId;
   if (isSafeEdit.value) {
-    for (const b of draftBlocks.value) {
-      const domEl = blockDomMap.get(b.id);
-      if (domEl) {
-        applyTextToDomParagraph(domEl, b.text);
-        applyDomParagraphStyles(domEl, b.id);
-      }
-    }
+    reconcileSafeEditDom();
   } else {
     void nextTick(() => resizeAllFreeTextareas());
   }
@@ -306,22 +314,63 @@ const stateError = computed<string | null>(() => {
 });
 
 const changedUpdates = computed(() => {
+  if (!isSafeEdit.value) return [];
   const list: PatchBlockUpdate[] = [];
+  const draftById = new Map<number, DocxBlock>();
   for (const b of draftBlocks.value) {
-    const orig = originalMap.value.get(b.id);
+    if (b.id >= 0) draftById.set(b.id, b);
+  }
+
+  const insertsByAnchor = new Map<number, InsertDocxBlock[]>();
+  let lastSeenOrigId: number | null = null;
+  for (const b of draftBlocks.value) {
+    if (b.id >= 0) {
+      lastSeenOrigId = b.id;
+      continue;
+    }
+    const anchorId = insertedAnchorMap.value[b.id] ?? lastSeenOrigId;
+    if (anchorId === null || anchorId === undefined || !originalMap.value.has(anchorId)) {
+      continue;
+    }
     const ov = blockStyleOverrides.value[b.id];
+    const hLvl = getHeadingLevel(b);
+    const bucket = insertsByAnchor.get(anchorId) || [];
+    bucket.push({
+      text: b.text,
+      heading_level: hLvl && hLvl >= 1 && hLvl <= 3 ? hLvl : ov?.heading_level ?? null,
+      font_family: ov?.font_family || null,
+      font_size: ov?.font_size ?? null,
+      bold: ov?.bold ?? null,
+      italic: ov?.italic ?? null,
+      underline: ov?.underline ?? null,
+      color: ov?.color || null,
+      align: ov?.align || null,
+    });
+    insertsByAnchor.set(anchorId, bucket);
+  }
+
+  for (const origId of originalMap.value.keys()) {
+    const origText = originalMap.value.get(origId) ?? "";
+    const draft = draftById.get(origId);
+    const isDeleted = !draft;
+    const ov = blockStyleOverrides.value[origId];
     const hasStyleChange = hasAnyStyleOverride(ov);
-    if (orig !== undefined && (orig !== b.text || hasStyleChange)) {
+    const textChanged = !isDeleted && draft.text !== origText;
+    const inserts = insertsByAnchor.get(origId) || [];
+    if (isDeleted || textChanged || hasStyleChange || inserts.length > 0) {
       list.push({
-        id: b.id,
-        text: b.text,
-        font_family: ov?.font_family || null,
-        font_size: ov?.font_size ?? null,
-        bold: ov?.bold ?? null,
-        italic: ov?.italic ?? null,
-        underline: ov?.underline ?? null,
-        color: ov?.color || null,
-        align: ov?.align || null,
+        id: origId,
+        text: isDeleted ? "" : draft.text,
+        font_family: isDeleted ? null : ov?.font_family || null,
+        font_size: isDeleted ? null : ov?.font_size ?? null,
+        bold: isDeleted ? null : ov?.bold ?? null,
+        italic: isDeleted ? null : ov?.italic ?? null,
+        underline: isDeleted ? null : ov?.underline ?? null,
+        color: isDeleted ? null : ov?.color || null,
+        align: isDeleted ? null : ov?.align || null,
+        heading_level: isDeleted ? null : ov?.heading_level ?? null,
+        delete: isDeleted,
+        insert_after: inserts.length > 0 ? inserts : undefined,
       });
     }
   }
@@ -457,17 +506,22 @@ function syncDraftFromProps() {
   draftBlocks.value = merged;
   const map = new Map<number, string>();
   const styleMap = new Map<number, string>();
+  const outlineMap = new Map<number, number | null>();
   for (const b of props.data.blocks) {
     map.set(b.id, b.text);
     styleMap.set(b.id, b.style_hint || "");
+    outlineMap.set(b.id, getHeadingLevel(b));
   }
   blockStyleOverrides.value = {};
+  insertedAnchorMap.value = {};
+  nextInsertedBlockId = -1;
   domComputedCache.value = {};
   undoStack.value = [];
   redoStack.value = [];
   pendingTextUndoBase.value = null;
   originalMap.value = map;
   originalStyleMap.value = styleMap;
+  originalOutlineMap.value = outlineMap;
   if (!isSafeEdit.value && merged.length > 0 && activeBlockId.value === null) {
     activeBlockId.value = merged[0].id;
   }
@@ -632,9 +686,106 @@ function applyDomParagraphStyles(domEl: HTMLElement, blockId: number) {
     }
   }
 
+  domEl.classList.remove(
+    "docx-heading-preview-0",
+    "docx-heading-preview-1",
+    "docx-heading-preview-2",
+    "docx-heading-preview-3"
+  );
+  if (ov?.heading_level !== undefined) {
+    domEl.classList.add(`docx-heading-preview-${ov.heading_level}`);
+  } else if (blockId < 0) {
+    const hLvl = b ? getHeadingLevel(b) : null;
+    domEl.classList.add(`docx-heading-preview-${hLvl && hLvl >= 1 && hLvl <= 3 ? hLvl : 0}`);
+  }
+
   const modified =
-    hasAnyStyleOverride(ov) || (b !== undefined && orig !== undefined && b.text !== orig);
+    blockId < 0 ||
+    hasAnyStyleOverride(ov) ||
+    (b !== undefined && orig !== undefined && b.text !== orig);
   domEl.classList.toggle("docx-para-modified", modified);
+}
+
+let cachedBodyParaStyle: { fontFamily: string; fontSize: string; lineHeight: string } | null = null;
+
+function createInsertedDomPara(block: DocxBlock, refEl: HTMLElement): HTMLElement {
+  const p = document.createElement("p");
+  p.dataset.blockId = String(block.id);
+  p.className = "docx-editable-para docx-inserted-para docx-para-modified";
+  p.title = `${blockLabel(block)} · 点击纸面原位编辑`;
+  if (cachedBodyParaStyle) {
+    if (cachedBodyParaStyle.fontFamily) p.style.fontFamily = cachedBodyParaStyle.fontFamily;
+    if (cachedBodyParaStyle.fontSize) p.style.fontSize = cachedBodyParaStyle.fontSize;
+    if (cachedBodyParaStyle.lineHeight) p.style.lineHeight = cachedBodyParaStyle.lineHeight;
+  } else {
+    const refCs = window.getComputedStyle(refEl);
+    if (refCs.fontFamily) p.style.fontFamily = refCs.fontFamily;
+    p.style.fontSize = "11pt";
+    p.style.lineHeight = "1.55";
+  }
+  p.style.margin = "0 0 6pt 0";
+  applyTextToDomParagraph(p, block.text);
+  applyDomParagraphStyles(p, block.id);
+  return p;
+}
+
+function refreshMappedBlockIds() {
+  mappedBlockIds.value = new Set(blockDomMap.keys());
+}
+
+function reconcileSafeEditDom() {
+  const host = previewHost.value;
+  if (!host || !isSafeEdit.value) {
+    blockDomMap.clear();
+    mappedBlockIds.value = new Set();
+    return;
+  }
+
+  host.querySelectorAll(".docx-inserted-para").forEach((el) => el.remove());
+  blockDomMap.clear();
+
+  const presentIds = new Set(draftBlocks.value.map((b) => b.id));
+  for (const [origId, domEl] of originalDomMap.entries()) {
+    if (presentIds.has(origId)) {
+      domEl.classList.remove("docx-para-deleted");
+      const block = draftBlocks.value.find((b) => b.id === origId);
+      const orig = originalMap.value.get(origId);
+      if (block) {
+        if (orig !== undefined && block.text !== orig) {
+          applyTextToDomParagraph(domEl, block.text);
+          domEl.dataset.textTouched = "1";
+        } else if (orig !== undefined && domEl.dataset.textTouched === "1") {
+          applyTextToDomParagraph(domEl, orig);
+          delete domEl.dataset.textTouched;
+        }
+        applyDomParagraphStyles(domEl, origId);
+      }
+      blockDomMap.set(origId, domEl);
+    } else {
+      domEl.classList.add("docx-para-deleted");
+    }
+  }
+
+  let lastPositionedEl: HTMLElement | null = null;
+  for (const b of draftBlocks.value) {
+    if (b.id >= 0) {
+      const el = blockDomMap.get(b.id);
+      if (el) lastPositionedEl = el;
+      continue;
+    }
+    const anchorId = insertedAnchorMap.value[b.id];
+    const refEl =
+      lastPositionedEl ||
+      (anchorId !== undefined ? originalDomMap.get(anchorId) ?? null : null);
+    if (refEl) {
+      const newEl = createInsertedDomPara(b, refEl);
+      refEl.after(newEl);
+      blockDomMap.set(b.id, newEl);
+      lastPositionedEl = newEl;
+    }
+  }
+
+  refreshMappedBlockIds();
 }
 
 /**
@@ -642,28 +793,29 @@ function applyDomParagraphStyles(domEl: HTMLElement, blockId: number) {
  * Headers, footers and footnotes live outside <article> and are never touched.
  */
 function bindEditableParagraphs() {
+  originalDomMap.clear();
   blockDomMap.clear();
-  const mapped = new Set<number>();
+  cachedBodyParaStyle = null;
   const host = previewHost.value;
   if (!host || !isSafeEdit.value) {
-    mappedBlockIds.value = mapped;
+    mappedBlockIds.value = new Set();
     return;
   }
 
   const domParas = Array.from(
     host.querySelectorAll("section.docx article p")
   ) as HTMLElement[];
-  const blocks = draftBlocks.value;
+  const origBlocks = props.data.blocks;
   let bIdx = 0;
 
   for (const p of domParas) {
-    if (bIdx >= blocks.length) break;
+    if (bIdx >= origBlocks.length) break;
     const domNorm = normalizeCmp(p.textContent || "");
 
     let matchedIdx = -1;
-    const limit = Math.min(blocks.length, bIdx + 12);
+    const limit = Math.min(origBlocks.length, bIdx + 12);
     for (let j = bIdx; j < limit; j++) {
-      const origNorm = normalizeCmp(originalMap.value.get(blocks[j].id) ?? blocks[j].text);
+      const origNorm = normalizeCmp(origBlocks[j].text);
       if (domNorm === origNorm) {
         matchedIdx = j;
         break;
@@ -671,8 +823,8 @@ function bindEditableParagraphs() {
     }
 
     if (matchedIdx === -1 && domNorm === "") {
-      for (let j = bIdx; j < Math.min(blocks.length, bIdx + 4); j++) {
-        const origNorm = normalizeCmp(originalMap.value.get(blocks[j].id) ?? blocks[j].text);
+      for (let j = bIdx; j < Math.min(origBlocks.length, bIdx + 4); j++) {
+        const origNorm = normalizeCmp(origBlocks[j].text);
         if (origNorm === "") {
           matchedIdx = j;
           break;
@@ -681,21 +833,46 @@ function bindEditableParagraphs() {
     }
 
     if (matchedIdx !== -1) {
-      const block = blocks[matchedIdx];
+      const block = origBlocks[matchedIdx];
       p.dataset.blockId = String(block.id);
       p.classList.add("docx-editable-para");
       p.title = `${blockLabel(block)} · 点击纸面原位编辑`;
-      blockDomMap.set(block.id, p);
-      mapped.add(block.id);
-      const orig = originalMap.value.get(block.id);
-      if (orig !== undefined && block.text !== orig) {
-        applyTextToDomParagraph(p, block.text);
+      originalDomMap.set(block.id, p);
+      if (
+        !cachedBodyParaStyle &&
+        block.kind === "paragraph" &&
+        !isHeading(block) &&
+        !p.closest("td, th") &&
+        block.text.trim() !== ""
+      ) {
+        const sample =
+          (Array.from(p.children).find(
+            (c) => c.tagName === "SPAN" && !hasEmbeddedMedia(c)
+          ) as HTMLElement | undefined) || p;
+        const cs = window.getComputedStyle(sample);
+        cachedBodyParaStyle = {
+          fontFamily: cs.fontFamily || "",
+          fontSize: cs.fontSize || "11pt",
+          lineHeight: cs.lineHeight || "1.55",
+        };
       }
-      applyDomParagraphStyles(p, block.id);
       bIdx = matchedIdx + 1;
     }
   }
-  mappedBlockIds.value = mapped;
+
+  reconcileSafeEditDom();
+
+  // Keep toolbar active immediately upon opening an existing document, just like Word/WPS.
+  if (activeBlockId.value === null || !blockDomMap.has(activeBlockId.value)) {
+    const firstMapped = draftBlocks.value.find((b) => blockDomMap.has(b.id));
+    if (firstMapped) {
+      const firstEl = blockDomMap.get(firstMapped.id);
+      if (firstEl) {
+        activeBlockId.value = firstMapped.id;
+        captureDomComputedStyle(firstMapped.id, firstEl);
+      }
+    }
+  }
 }
 
 async function renderDocxPreview(force = false) {
@@ -823,6 +1000,165 @@ function readEditableParagraphText(paraEl: HTMLElement, fallbackHadTrailingNl: b
   return out;
 }
 
+function getCaretTextOffsetInTarget(target: HTMLElement): number | null {
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0 || !sel.isCollapsed) return null;
+  const range = sel.getRangeAt(0);
+  if (!target.contains(range.startContainer)) return null;
+
+  let acc = 0;
+  let lastWasNl = false;
+  let found = false;
+
+  const appendNl = () => {
+    acc += 1;
+    lastWasNl = true;
+  };
+
+  const walk = (node: Node) => {
+    if (found) return;
+    if (node === range.startContainer) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        const len = Math.min(range.startOffset, node.textContent?.length ?? 0);
+        acc += len;
+        found = true;
+        return;
+      }
+      const children = Array.from(node.childNodes);
+      const stopAt = Math.min(range.startOffset, children.length);
+      for (let i = 0; i < stopAt; i++) {
+        walk(children[i]);
+        if (found) return;
+      }
+      found = true;
+      return;
+    }
+    if (node.nodeType === Node.TEXT_NODE) {
+      const txt = node.textContent || "";
+      acc += txt.length;
+      if (txt.length > 0) lastWasNl = txt.endsWith("\n");
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    const el = node as HTMLElement;
+    if (el.tagName === "IMG" || el.tagName === "SVG" || el.tagName === "CANVAS") return;
+    if (el.tagName === "BR") {
+      appendNl();
+      return;
+    }
+    const isBlockDiv = el !== target && (el.tagName === "DIV" || el.tagName === "P");
+    if (isBlockDiv && acc > 0 && !lastWasNl) {
+      appendNl();
+    }
+    for (const child of Array.from(el.childNodes)) {
+      walk(child);
+      if (found) return;
+    }
+  };
+
+  walk(target);
+  return acc;
+}
+
+function placeCaretAtTextOffset(target: HTMLElement, offset: number) {
+  const sel = window.getSelection();
+  if (!sel) return;
+  let remaining = Math.max(0, offset);
+  const range = document.createRange();
+  let placed = false;
+
+  const walk = (node: Node) => {
+    if (placed) return;
+    if (node.nodeType === Node.TEXT_NODE) {
+      const len = node.textContent?.length ?? 0;
+      if (remaining <= len) {
+        range.setStart(node, remaining);
+        range.collapse(true);
+        placed = true;
+        return;
+      }
+      remaining -= len;
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    const el = node as HTMLElement;
+    if (el.tagName === "IMG" || el.tagName === "SVG" || el.tagName === "CANVAS") return;
+    if (el.tagName === "BR") {
+      if (remaining === 0) {
+        range.setStartBefore(el);
+        range.collapse(true);
+        placed = true;
+        return;
+      }
+      if (remaining === 1) {
+        range.setStartAfter(el);
+        range.collapse(true);
+        placed = true;
+        return;
+      }
+      remaining -= 1;
+      return;
+    }
+    for (const child of Array.from(el.childNodes)) {
+      walk(child);
+      if (placed) return;
+    }
+  };
+
+  walk(target);
+  if (!placed) {
+    range.selectNodeContents(target);
+    range.collapse(false);
+  }
+  sel.removeAllRanges();
+  sel.addRange(range);
+}
+
+function insertParagraphAfterSafeEdit(
+  sourceBlockId: number,
+  afterText: string,
+  focusStart = true
+): DocxBlock | null {
+  if (stateError.value || !isSafeEdit.value || viewMode.value !== "page") return null;
+  const idx = draftBlocks.value.findIndex((b) => b.id === sourceBlockId);
+  if (idx < 0) return null;
+  const sourceBlock = draftBlocks.value[idx];
+  const sourceEl = blockDomMap.get(sourceBlockId);
+  if (!sourceEl || sourceBlock.kind === "table_cell" || sourceEl.closest("td, th")) {
+    return null;
+  }
+
+  const anchorId =
+    sourceBlock.id >= 0 ? sourceBlock.id : insertedAnchorMap.value[sourceBlock.id];
+  if (anchorId === undefined) return null;
+
+  const newId = nextInsertedBlockId--;
+  const newBlock: DocxBlock = {
+    id: newId,
+    kind: "paragraph",
+    text: afterText,
+    style_hint: "Normal",
+    outline_level: null,
+  };
+  insertedAnchorMap.value = { ...insertedAnchorMap.value, [newId]: anchorId };
+  draftBlocks.value.splice(idx + 1, 0, newBlock);
+
+  const newEl = createInsertedDomPara(newBlock, sourceEl);
+  sourceEl.after(newEl);
+  blockDomMap.set(newId, newEl);
+  refreshMappedBlockIds();
+
+  deactivateDomEditing(false);
+  suppressDomNewlineBlockId = newId;
+  suppressDomNewlineAt = performance.now();
+  startDomEditing(newId, newEl);
+  if (focusStart && activeEditableEl) {
+    placeCaretAtTextOffset(activeEditableEl, 0);
+  }
+  emit("dirty", currentDirty());
+  return newBlock;
+}
+
 function placeCaretAtPointOrEnd(target: HTMLElement, clientX?: number, clientY?: number) {
   const sel = window.getSelection();
   if (!sel) return;
@@ -906,13 +1242,29 @@ function onDomEditableInput() {
   );
   if (nextText !== block.text) {
     block.text = nextText;
+    activeEditableBlockEl.dataset.textTouched = "1";
     const orig = originalMap.value.get(block.id);
     const hasOv = hasAnyStyleOverride(blockStyleOverrides.value[block.id]);
     activeEditableBlockEl.classList.toggle(
       "docx-para-modified",
-      hasOv || (orig !== undefined && block.text !== orig)
+      block.id < 0 || hasOv || (orig !== undefined && block.text !== orig)
     );
     emit("dirty", currentDirty());
+  }
+}
+
+function onDomEditableBeforeInput(e: Event) {
+  const ie = e as InputEvent;
+  if (
+    suppressDomNewlineBlockId !== null &&
+    suppressDomNewlineBlockId === activeEditableBlockId &&
+    performance.now() - suppressDomNewlineAt < 120 &&
+    (ie.inputType === "insertLineBreak" ||
+      ie.inputType === "insertParagraph" ||
+      (ie.inputType === "insertText" && (ie.data === "\n" || ie.data === "\r")))
+  ) {
+    ie.preventDefault();
+    suppressDomNewlineBlockId = null;
   }
 }
 
@@ -924,7 +1276,7 @@ function onDomEditablePaste(e: ClipboardEvent) {
 }
 
 function onDomEditableKeydown(e: KeyboardEvent) {
-  if (activeEditableBlockId === null || !activeEditableEl) return;
+  if (activeEditableBlockId === null || !activeEditableEl || !activeEditableBlockEl) return;
   const mod = e.ctrlKey || e.metaKey;
   if (mod && e.key.toLowerCase() === "b") {
     e.preventDefault();
@@ -951,22 +1303,126 @@ function onDomEditableKeydown(e: KeyboardEvent) {
     redoWord();
     return;
   }
+  if (e.isComposing || e.keyCode === 229) {
+    e.stopPropagation();
+    return;
+  }
+  if (activeEditableBlockId === suppressDomNewlineBlockId) {
+    suppressDomNewlineBlockId = null;
+  }
   if (e.key === "Escape") {
     e.preventDefault();
     e.stopPropagation();
     flushPendingTextUndo();
-    deactivateDomEditing(true);
+    deactivateDomEditing(false);
     return;
+  }
+  if (e.key === "Enter" && !e.shiftKey && !mod && !e.altKey) {
+    const idx = draftBlocks.value.findIndex((b) => b.id === activeEditableBlockId);
+    const block = idx >= 0 ? draftBlocks.value[idx] : null;
+    if (block && block.kind === "paragraph" && !activeEditableBlockEl.closest("td, th")) {
+      e.preventDefault();
+      e.stopPropagation();
+      const offset = getCaretTextOffsetInTarget(activeEditableEl) ?? block.text.length;
+      const before = block.text.slice(0, offset);
+      const after = block.text.slice(offset);
+      flushPendingTextUndo();
+      pushUndoSnapshot();
+      block.text = before;
+      applyTextToDomParagraph(activeEditableBlockEl, before);
+      activeEditableBlockEl.dataset.textTouched = "1";
+      applyDomParagraphStyles(activeEditableBlockEl, block.id);
+      insertParagraphAfterSafeEdit(block.id, after, true);
+      return;
+    }
+  }
+  if (e.key === "Backspace" && !e.shiftKey && !mod && !e.altKey) {
+    const offset = getCaretTextOffsetInTarget(activeEditableEl);
+    const sel = window.getSelection();
+    if (offset === 0 && sel?.isCollapsed) {
+      const idx = draftBlocks.value.findIndex((b) => b.id === activeEditableBlockId);
+      const block = idx >= 0 ? draftBlocks.value[idx] : null;
+      if (
+        block &&
+        idx > 0 &&
+        block.kind === "paragraph" &&
+        !activeEditableBlockEl.closest("td, th") &&
+        !(block.id >= 0 && hasEmbeddedMedia(activeEditableBlockEl))
+      ) {
+        const prev = draftBlocks.value[idx - 1];
+        const prevEl = blockDomMap.get(prev.id);
+        if (block.text === "") {
+          e.preventDefault();
+          e.stopPropagation();
+          flushPendingTextUndo();
+          pushUndoSnapshot();
+          const curEl = activeEditableBlockEl;
+          deactivateDomEditing(false);
+          draftBlocks.value.splice(idx, 1);
+          if (block.id >= 0) {
+            curEl.classList.add("docx-para-deleted");
+            blockDomMap.delete(block.id);
+          } else {
+            curEl.remove();
+            blockDomMap.delete(block.id);
+            const copy = { ...insertedAnchorMap.value };
+            delete copy[block.id];
+            insertedAnchorMap.value = copy;
+          }
+          refreshMappedBlockIds();
+          if (prevEl) {
+            startDomEditing(prev.id, prevEl);
+          } else {
+            activeBlockId.value = draftBlocks.value[Math.max(0, idx - 1)]?.id ?? null;
+          }
+          emit("dirty", currentDirty());
+          return;
+        }
+        if (prev.kind === "paragraph" && prevEl && !prevEl.closest("td, th")) {
+          e.preventDefault();
+          e.stopPropagation();
+          flushPendingTextUndo();
+          pushUndoSnapshot();
+          const curEl = activeEditableBlockEl;
+          deactivateDomEditing(false);
+          const joinOffset = prev.text.length;
+          prev.text += block.text;
+          applyTextToDomParagraph(prevEl, prev.text);
+          prevEl.dataset.textTouched = "1";
+          applyDomParagraphStyles(prevEl, prev.id);
+          draftBlocks.value.splice(idx, 1);
+          if (block.id >= 0) {
+            curEl.classList.add("docx-para-deleted");
+            blockDomMap.delete(block.id);
+          } else {
+            curEl.remove();
+            blockDomMap.delete(block.id);
+            const copy = { ...insertedAnchorMap.value };
+            delete copy[block.id];
+            insertedAnchorMap.value = copy;
+          }
+          refreshMappedBlockIds();
+          startDomEditing(prev.id, prevEl);
+          if (activeEditableEl) {
+            placeCaretAtTextOffset(activeEditableEl, joinOffset);
+          }
+          emit("dirty", currentDirty());
+          return;
+        }
+      }
+    }
   }
   if (e.key === "ArrowUp" || e.key === "ArrowDown") {
     const edges = getCaretEdgesInTarget(activeEditableEl);
     if ((e.key === "ArrowUp" && edges.atStart) || (e.key === "ArrowDown" && edges.atEnd)) {
-      const ids = Array.from(blockDomMap.keys());
-      const curPos = ids.indexOf(activeEditableBlockId);
+      const mappedOrderedIds = draftBlocks.value
+        .map((b) => b.id)
+        .filter((id) => blockDomMap.has(id));
+      const curPos = mappedOrderedIds.indexOf(activeEditableBlockId);
       const nextPos = e.key === "ArrowUp" ? curPos - 1 : curPos + 1;
-      if (nextPos >= 0 && nextPos < ids.length) {
+      if (nextPos >= 0 && nextPos < mappedOrderedIds.length) {
         e.preventDefault();
-        const nextId = ids[nextPos];
+        const nextId = mappedOrderedIds[nextPos];
         const nextEl = blockDomMap.get(nextId);
         if (nextEl) {
           startDomEditing(nextId, nextEl);
@@ -992,6 +1448,7 @@ function onDomEditableBlur(e: FocusEvent) {
 function deactivateDomEditing(clearSelection = false) {
   flushPendingTextUndo();
   if (activeEditableEl) {
+    activeEditableEl.removeEventListener("beforeinput", onDomEditableBeforeInput);
     activeEditableEl.removeEventListener("input", onDomEditableInput);
     activeEditableEl.removeEventListener("paste", onDomEditablePaste);
     activeEditableEl.removeEventListener("keydown", onDomEditableKeydown);
@@ -1034,6 +1491,7 @@ function startDomEditing(
   // "plaintext-only" prevents rich HTML pastes in Chromium/WebView2
   editTarget.setAttribute("contenteditable", "plaintext-only");
   editTarget.setAttribute("spellcheck", "false");
+  editTarget.addEventListener("beforeinput", onDomEditableBeforeInput);
   editTarget.addEventListener("input", onDomEditableInput);
   editTarget.addEventListener("paste", onDomEditablePaste);
   editTarget.addEventListener("keydown", onDomEditableKeydown);
@@ -1077,7 +1535,52 @@ function onPreviewClick(e: MouseEvent) {
       return;
     }
   }
-  deactivateDomEditing(true);
+
+  // Click on paper margin or empty trailing paper sheet appends / continues typing cleanly
+  const sec = target.closest("section.docx") as HTMLElement | null;
+  if (sec && !target.closest("table")) {
+    const secParas = Array.from(
+      sec.querySelectorAll("article p[data-block-id]")
+    ) as HTMLElement[];
+    for (const pEl of secParas) {
+      if (pEl.classList.contains("docx-para-deleted")) continue;
+      const rect = pEl.getBoundingClientRect();
+      if (e.clientY >= rect.top - 6 && e.clientY <= rect.bottom + 6) {
+        const id = Number(pEl.dataset.blockId);
+        if (Number.isFinite(id)) {
+          startDomEditing(id, pEl, e.clientX, e.clientY);
+          return;
+        }
+      }
+    }
+
+    let lastBodyBlock: DocxBlock | null = null;
+    let lastBodyEl: HTMLElement | null = null;
+    for (let i = draftBlocks.value.length - 1; i >= 0; i--) {
+      const candidate = draftBlocks.value[i];
+      const el = blockDomMap.get(candidate.id);
+      if (candidate.kind === "paragraph" && el && !el.closest("td, th")) {
+        lastBodyBlock = candidate;
+        lastBodyEl = el;
+        break;
+      }
+    }
+    if (lastBodyBlock && lastBodyEl) {
+      const lastRect = lastBodyEl.getBoundingClientRect();
+      if (e.clientY > lastRect.bottom + 4) {
+        if (lastBodyBlock.text === "") {
+          startDomEditing(lastBodyBlock.id, lastBodyEl);
+        } else if (!stateError.value) {
+          flushPendingTextUndo();
+          pushUndoSnapshot();
+          insertParagraphAfterSafeEdit(lastBodyBlock.id, "", true);
+        }
+        return;
+      }
+    }
+  }
+
+  deactivateDomEditing(false);
 }
 
 // --- Active Paragraph & Format Bar State ---
@@ -1161,7 +1664,7 @@ function stepActiveFontSize(delta: number) {
 
 function setActiveHeadingLevel(lvlStr: string) {
   const b = activeBlock.value;
-  if (!b || isSafeEdit.value) return;
+  if (!b || stateError.value) return;
   const lvl = Number.parseInt(lvlStr, 10);
   flushPendingTextUndo();
   pushUndoSnapshot();
@@ -1172,10 +1675,32 @@ function setActiveHeadingLevel(lvlStr: string) {
     b.style_hint = "Normal";
     b.outline_level = null;
   }
-  void nextTick(() => {
-    const ta = freeRowRefs.get(b.id)?.querySelector("textarea");
-    if (ta) autoResizeFreeTextarea(ta);
-  });
+  if (isSafeEdit.value) {
+    const cur = blockStyleOverrides.value[b.id] || {};
+    const next: WordBlockStyleOverride = { ...cur };
+    const origLvl = originalOutlineMap.value.get(b.id) ?? null;
+    const origCode = origLvl && origLvl >= 1 && origLvl <= 3 ? origLvl : 0;
+    const targetCode = lvl >= 1 && lvl <= 3 ? lvl : 0;
+    if (b.id >= 0 && targetCode === origCode) {
+      delete next.heading_level;
+    } else {
+      next.heading_level = targetCode;
+    }
+    if (!hasAnyStyleOverride(next)) {
+      const copy = { ...blockStyleOverrides.value };
+      delete copy[b.id];
+      blockStyleOverrides.value = copy;
+    } else {
+      blockStyleOverrides.value = { ...blockStyleOverrides.value, [b.id]: next };
+    }
+    const domEl = blockDomMap.get(b.id);
+    if (domEl) applyDomParagraphStyles(domEl, b.id);
+  } else {
+    void nextTick(() => {
+      const ta = freeRowRefs.get(b.id)?.querySelector("textarea");
+      if (ta) autoResizeFreeTextarea(ta);
+    });
+  }
   emit("dirty", currentDirty());
 }
 
@@ -1222,10 +1747,26 @@ function onBlockInput(b?: DocxBlock) {
 function resetBlock(b: DocxBlock) {
   flushPendingTextUndo();
   pushUndoSnapshot();
+  if (b.id < 0) {
+    if (activeEditableBlockId === b.id) deactivateDomEditing(false);
+    const idx = draftBlocks.value.findIndex((x) => x.id === b.id);
+    if (idx >= 0) draftBlocks.value.splice(idx, 1);
+    const anchorCopy = { ...insertedAnchorMap.value };
+    delete anchorCopy[b.id];
+    insertedAnchorMap.value = anchorCopy;
+    const ovCopy = { ...blockStyleOverrides.value };
+    delete ovCopy[b.id];
+    blockStyleOverrides.value = ovCopy;
+    reconcileSafeEditDom();
+    emit("dirty", currentDirty());
+    return;
+  }
   const orig = originalMap.value.get(b.id);
   if (orig !== undefined) {
     b.text = orig;
   }
+  b.style_hint = originalStyleMap.value.get(b.id) || "Normal";
+  b.outline_level = originalOutlineMap.value.get(b.id) ?? null;
   if (blockStyleOverrides.value[b.id]) {
     const copy = { ...blockStyleOverrides.value };
     delete copy[b.id];
@@ -1233,9 +1774,70 @@ function resetBlock(b: DocxBlock) {
   }
   const domEl = blockDomMap.get(b.id);
   if (domEl) {
-    applyTextToDomParagraph(domEl, b.text);
+    if (orig !== undefined) applyTextToDomParagraph(domEl, b.text);
+    delete domEl.dataset.textTouched;
     applyDomParagraphStyles(domEl, b.id);
   }
+  emit("dirty", currentDirty());
+}
+
+function patchUpdateTitle(u: PatchBlockUpdate): string {
+  const b = draftBlocks.value.find((x) => x.id === u.id);
+  if (u.delete) {
+    const insertSuffix = u.insert_after?.length ? `（后附新增 ${u.insert_after.length} 段）` : "";
+    return `段落 #${u.id + 1} · 已删除${insertSuffix}`;
+  }
+  const base = b ? blockLabel(b) : `段落 #${u.id + 1}`;
+  if (u.insert_after?.length) {
+    return `${base}（+新增 ${u.insert_after.length} 段）`;
+  }
+  return base;
+}
+
+function resetPatchUpdate(origId: number) {
+  deactivateDomEditing(false);
+  flushPendingTextUndo();
+  pushUndoSnapshot();
+
+  const removeIds = new Set<number>();
+  for (const [insIdStr, anchor] of Object.entries(insertedAnchorMap.value)) {
+    if (anchor === origId) removeIds.add(Number(insIdStr));
+  }
+  if (removeIds.size > 0) {
+    draftBlocks.value = draftBlocks.value.filter((b) => !removeIds.has(b.id));
+    const nextAnchors = { ...insertedAnchorMap.value };
+    const nextOverrides = { ...blockStyleOverrides.value };
+    for (const rid of removeIds) {
+      delete nextAnchors[rid];
+      delete nextOverrides[rid];
+    }
+    insertedAnchorMap.value = nextAnchors;
+    blockStyleOverrides.value = nextOverrides;
+  }
+
+  let existing = draftBlocks.value.find((b) => b.id === origId);
+  if (!existing) {
+    const origBlock = props.data.blocks.find((b) => b.id === origId);
+    if (origBlock) {
+      const insertAt = draftBlocks.value.findIndex((b) => b.id >= 0 && b.id > origId);
+      const restored = { ...origBlock };
+      if (insertAt < 0) draftBlocks.value.push(restored);
+      else draftBlocks.value.splice(insertAt, 0, restored);
+      existing = restored;
+    }
+  }
+  if (existing) {
+    const orig = originalMap.value.get(origId);
+    if (orig !== undefined) existing.text = orig;
+    existing.style_hint = originalStyleMap.value.get(origId) || "Normal";
+    existing.outline_level = originalOutlineMap.value.get(origId) ?? null;
+  }
+  if (blockStyleOverrides.value[origId]) {
+    const copy = { ...blockStyleOverrides.value };
+    delete copy[origId];
+    blockStyleOverrides.value = copy;
+  }
+  reconcileSafeEditDom();
   emit("dirty", currentDirty());
 }
 
@@ -1248,21 +1850,17 @@ function resetAllBlocks() {
   flushPendingTextUndo();
   pushUndoSnapshot();
   blockStyleOverrides.value = {};
-  for (const b of draftBlocks.value) {
-    const orig = originalMap.value.get(b.id);
-    if (orig !== undefined) {
-      b.text = orig;
-    }
-    const domEl = blockDomMap.get(b.id);
-    if (domEl) {
-      applyTextToDomParagraph(domEl, b.text);
-      applyDomParagraphStyles(domEl, b.id);
-    }
+  insertedAnchorMap.value = {};
+  draftBlocks.value = props.data.blocks.map((b) => ({ ...b }));
+  for (const domEl of originalDomMap.values()) {
+    delete domEl.dataset.textTouched;
   }
+  reconcileSafeEditDom();
   emit("dirty", currentDirty());
 }
 
 function isBlockModified(b: DocxBlock): boolean {
+  if (b.id < 0) return true;
   const orig = originalMap.value.get(b.id);
   return (
     (orig !== undefined && orig !== b.text) ||
@@ -1577,6 +2175,19 @@ function onFreeTextareaFocus(b: DocxBlock) {
   activeBlockId.value = b.id;
 }
 
+function onFreeTextareaBeforeInput(b: DocxBlock, e: Event) {
+  const ie = e as InputEvent;
+  if (
+    suppressFreeNewlineBlockId === b.id &&
+    performance.now() - suppressFreeNewlineAt < 120 &&
+    (ie.inputType === "insertLineBreak" ||
+      (ie.inputType === "insertText" && (ie.data === "\n" || ie.data === "\r")))
+  ) {
+    ie.preventDefault();
+    suppressFreeNewlineBlockId = null;
+  }
+}
+
 function onFreeTextareaInput(b: DocxBlock, e: Event) {
   const ta = e.target as HTMLTextAreaElement;
   scheduleCoalescedTextUndo(b.id);
@@ -1669,12 +2280,17 @@ function onFreeTextareaKeydown(b: DocxBlock, idx: number, e: KeyboardEvent) {
     return;
   }
 
+  if (e.isComposing || e.keyCode === 229) return;
+  if (suppressFreeNewlineBlockId === b.id) {
+    suppressFreeNewlineBlockId = null;
+  }
   const ta = e.target as HTMLTextAreaElement;
   const selStart = ta.selectionStart ?? 0;
   const selEnd = ta.selectionEnd ?? selStart;
 
   if (e.key === "Enter" && !e.shiftKey) {
     e.preventDefault();
+    e.stopPropagation();
     flushPendingTextUndo();
     pushUndoSnapshot();
     const before = b.text.slice(0, selStart);
@@ -1697,6 +2313,8 @@ function onFreeTextareaKeydown(b: DocxBlock, idx: number, e: KeyboardEvent) {
     blockRenderLimit.value = Math.max(blockRenderLimit.value, draftBlocks.value.length + 1);
     draftBlocks.value.splice(idx + 1, 0, newBlock);
     activeBlockId.value = newId;
+    suppressFreeNewlineBlockId = newId;
+    suppressFreeNewlineAt = performance.now();
     void nextTick(() => resizeAllFreeTextareas());
     emit("dirty", currentDirty());
     focusFreeBlockAt(newId, 0);
@@ -1751,21 +2369,16 @@ function onFreeTextareaKeydown(b: DocxBlock, idx: number, e: KeyboardEvent) {
   }
 }
 
-function addFreeBlock(headingLevel = 0) {
-  flushPendingTextUndo();
-  pushUndoSnapshot();
-  const nextId = nextFreeBlockId();
-  blockRenderLimit.value = Math.max(blockRenderLimit.value, draftBlocks.value.length + 1);
-  draftBlocks.value.push({
-    id: nextId,
-    kind: "paragraph",
-    text: "",
-    style_hint: headingLevel > 0 ? `Heading${headingLevel}` : "Normal",
-    outline_level: headingLevel > 0 ? headingLevel : null,
-  });
-  activeBlockId.value = nextId;
-  emit("dirty", currentDirty());
-  focusFreeBlockAt(nextId, 0);
+function onFreePaperClick(e: MouseEvent) {
+  colorMenuOpen.value = false;
+  if (viewMode.value === "reading") return;
+  const target = e.target as HTMLElement | null;
+  if (target?.closest("textarea, button")) return;
+  const last = draftBlocks.value[draftBlocks.value.length - 1];
+  if (last) {
+    activeBlockId.value = last.id;
+    focusFreeBlockAt(last.id, last.text.length);
+  }
 }
 
 function getPendingUpdates() {
@@ -1838,7 +2451,7 @@ function onWorkspaceKeydown(e: KeyboardEvent) {
 
 // --- Print Preview & System Print ---
 const hasUnmappedModified = computed(() =>
-  changedUpdates.value.some((u) => !mappedBlockIds.value.has(u.id))
+  changedUpdates.value.some((u) => !u.delete && !mappedBlockIds.value.has(u.id))
 );
 
 const printUsesDraft = computed(
@@ -1856,6 +2469,7 @@ async function prepareForPrint(): Promise<void> {
 function cleanSectionHtmlForPrint(sec: Element): string {
   const clone = sec.cloneNode(true) as HTMLElement;
   clone.classList.remove("print-page-excluded");
+  clone.querySelectorAll(".docx-para-deleted").forEach((el) => el.remove());
   clone.querySelectorAll("[contenteditable]").forEach((el) => {
     el.removeAttribute("contenteditable");
     el.removeAttribute("spellcheck");
@@ -1865,9 +2479,14 @@ function cleanSectionHtmlForPrint(sec: Element): string {
     el.removeAttribute("title");
     el.classList.remove(
       "docx-editable-para",
+      "docx-inserted-para",
       "docx-para-modified",
       "docx-para-flash",
-      "docx-para-editing"
+      "docx-para-editing",
+      "docx-heading-preview-0",
+      "docx-heading-preview-1",
+      "docx-heading-preview-2",
+      "docx-heading-preview-3"
     );
   });
   return clone.outerHTML;
@@ -1984,11 +2603,28 @@ function onWordContextMenu(e: MouseEvent) {
     });
   }
 
-  if (!isSafeEdit.value && viewMode.value !== "reading") {
+  if (!isSafeEdit.value && viewMode.value !== "reading" && draftBlocks.value.length > 0) {
     items.push({
       id: "word-add-para",
       label: "在末尾添加新段落",
-      action: () => addFreeBlock(0),
+      action: () => {
+        const last = draftBlocks.value[draftBlocks.value.length - 1];
+        if (!last) return;
+        flushPendingTextUndo();
+        pushUndoSnapshot();
+        const nextId = nextFreeBlockId();
+        blockRenderLimit.value = Math.max(blockRenderLimit.value, draftBlocks.value.length + 1);
+        draftBlocks.value.push({
+          id: nextId,
+          kind: "paragraph",
+          text: "",
+          style_hint: "Normal",
+          outline_level: null,
+        });
+        activeBlockId.value = nextId;
+        emit("dirty", currentDirty());
+        focusFreeBlockAt(nextId, 0);
+      },
     });
   }
 
@@ -2078,6 +2714,10 @@ onMounted(async () => {
     await renderDocxPreview();
   } else if (!isSafeEdit.value) {
     resizeAllFreeTextareas();
+    if (props.data.mode === "new_doc" && draftBlocks.value.length > 0) {
+      activeBlockId.value = draftBlocks.value[0].id;
+      focusFreeBlockAt(draftBlocks.value[0].id, 0);
+    }
   }
 });
 
@@ -2169,9 +2809,8 @@ defineExpose({
       <!-- Format Controls -->
       <div class="fmt-group" :class="{ disabled: activeBlockId === null || viewMode === 'list' }">
         <select
-          v-if="!isSafeEdit"
           class="fmt-select style-select"
-          :disabled="activeBlockId === null"
+          :disabled="activeBlockId === null || viewMode === 'list'"
           :value="activeHeadingValue"
           aria-label="段落样式"
           title="段落样式"
@@ -2197,7 +2836,7 @@ defineExpose({
             })
           "
         >
-          <option value="">{{ isSafeEdit ? "原字体" : "默认字体" }}</option>
+          <option value="">默认字体</option>
           <option
             v-if="
               activeFormatState.fontFamily &&
@@ -2235,7 +2874,7 @@ defineExpose({
             })
           "
         >
-          <option value="">{{ isSafeEdit ? "原字号" : "默认" }}</option>
+          <option value="">默认</option>
           <option
             v-if="
               activeFormatState.fontSize !== null &&
@@ -2452,15 +3091,6 @@ defineExpose({
           <Search :size="13" />
           <input v-model="filterText" placeholder="筛选段落或表格..." />
         </div>
-      </template>
-
-      <template v-if="!isSafeEdit">
-        <button type="button" class="btn btn-outline btn-xs" @click="addFreeBlock(1)">
-          <Plus :size="12" />添加标题
-        </button>
-        <button type="button" class="btn btn-outline btn-xs" @click="addFreeBlock(0)">
-          <Plus :size="12" />添加段落
-        </button>
       </template>
     </div>
 
@@ -2698,14 +3328,19 @@ defineExpose({
           <ul v-else class="nav-mod-list">
             <li v-for="u in changedUpdates" :key="u.id" class="nav-mod-card">
               <div class="nav-mod-head">
-                <button type="button" class="nav-mod-jump" @click="scrollToBlock(u.id)">
-                  {{ blockLabel(draftBlocks.find((b) => b.id === u.id)!) }}
+                <button
+                  type="button"
+                  class="nav-mod-jump"
+                  :disabled="Boolean(u.delete)"
+                  @click="!u.delete && scrollToBlock(u.id)"
+                >
+                  {{ patchUpdateTitle(u) }}
                 </button>
                 <button
                   type="button"
                   class="btn-reset"
                   title="还原此段"
-                  @click="resetBlock(draftBlocks.find((b) => b.id === u.id)!)"
+                  @click="resetPatchUpdate(u.id)"
                 >
                   <RotateCcw :size="11" />还原
                 </button>
@@ -2713,8 +3348,8 @@ defineExpose({
               <div class="nav-mod-old" :title="originalMap.get(u.id)">
                 原：{{ originalMap.get(u.id) || "（空）" }}
               </div>
-              <div class="nav-mod-new" :title="u.text">
-                改：{{ u.text || "（空）" }}
+              <div class="nav-mod-new" :title="u.delete ? '（已删除）' : u.text">
+                {{ u.delete ? "改：（已删除）" : `改：${u.text || "（空）"}` }}
               </div>
             </li>
           </ul>
@@ -2886,7 +3521,7 @@ defineExpose({
           @wheel="onPreviewWheel"
         >
           <div class="docx-zoom-frame" :style="{ zoom: `${zoom}%` }">
-            <div class="word-paper-editor">
+            <div class="word-paper-editor" @click="onFreePaperClick">
               <div
                 v-for="(b, idx) in visibleFreeBlocks"
                 :key="b.id"
@@ -2912,14 +3547,8 @@ defineExpose({
                   :style="freeParagraphStyle(b)"
                   :readonly="viewMode === 'reading'"
                   :rows="1"
-                  :placeholder="
-                    idx === 0 && draftBlocks.length === 1
-                      ? '在此输入正文或标题（按 Enter 换段，Backspace 合并上段）...'
-                      : getHeadingLevel(b)
-                        ? '输入标题...'
-                        : ''
-                  "
                   @focus="onFreeTextareaFocus(b)"
+                  @beforeinput="onFreeTextareaBeforeInput(b, $event)"
                   @input="onFreeTextareaInput(b, $event)"
                   @paste="onFreeTextareaPaste(b, idx, $event)"
                   @keydown="onFreeTextareaKeydown(b, idx, $event)"
@@ -3782,6 +4411,41 @@ defineExpose({
 .word-preview-scroll :deep(.docx-para-modified) {
   border-left: 2.5px solid #2563eb !important;
   padding-left: 6px;
+}
+
+.word-preview-scroll :deep(.docx-para-deleted) {
+  display: none !important;
+}
+
+.word-preview-scroll :deep(.docx-inserted-para) {
+  min-height: 1.4em;
+}
+
+.word-preview-scroll :deep(.docx-heading-preview-1),
+.word-preview-scroll :deep(.docx-heading-preview-1 > span) {
+  font-size: 16pt;
+  font-weight: 700;
+  line-height: 1.4;
+}
+
+.word-preview-scroll :deep(.docx-heading-preview-2),
+.word-preview-scroll :deep(.docx-heading-preview-2 > span) {
+  font-size: 14pt;
+  font-weight: 700;
+  line-height: 1.45;
+}
+
+.word-preview-scroll :deep(.docx-heading-preview-3),
+.word-preview-scroll :deep(.docx-heading-preview-3 > span) {
+  font-size: 12pt;
+  font-weight: 700;
+  line-height: 1.5;
+}
+
+.word-preview-scroll :deep(.docx-heading-preview-0),
+.word-preview-scroll :deep(.docx-heading-preview-0 > span) {
+  font-size: 11pt;
+  font-weight: 400;
 }
 
 .word-preview-scroll :deep(.docx-para-editing) {

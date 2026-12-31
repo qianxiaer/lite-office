@@ -262,7 +262,28 @@ pub struct WordDocumentData {
     pub warnings: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct InsertDocxBlock {
+    pub text: String,
+    #[serde(default)]
+    pub heading_level: Option<u8>,
+    #[serde(default)]
+    pub font_family: Option<String>,
+    #[serde(default)]
+    pub font_size: Option<f64>,
+    #[serde(default)]
+    pub bold: Option<bool>,
+    #[serde(default)]
+    pub italic: Option<bool>,
+    #[serde(default)]
+    pub underline: Option<bool>,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub align: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PatchBlockUpdate {
     pub id: usize,
     pub text: String,
@@ -280,6 +301,12 @@ pub struct PatchBlockUpdate {
     pub color: Option<String>,
     #[serde(default)]
     pub align: Option<String>,
+    #[serde(default)]
+    pub heading_level: Option<u8>,
+    #[serde(default)]
+    pub delete: bool,
+    #[serde(default)]
+    pub insert_after: Vec<InsertDocxBlock>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

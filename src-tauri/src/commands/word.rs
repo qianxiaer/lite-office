@@ -5,7 +5,9 @@ use crate::commands::common::{
     validate_zip_package, TempFileGuard, MAX_BLOCKS, MAX_BLOCK_TEXT_CHARS, MAX_FILE_BYTES,
     MAX_XML_BYTES, MAX_ZIP_ENTRY_BYTES,
 };
-use crate::models::{CreateDocxBlock, CreateDocxRequest, DocxBlock, PatchDocxRequest, WordDocumentData};
+use crate::models::{
+    CreateDocxBlock, CreateDocxRequest, DocxBlock, PatchDocxRequest, WordDocumentData,
+};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use quick_xml::events::{BytesEnd, BytesStart, BytesText, Event};
@@ -215,6 +217,195 @@ fn parse_styles_outline_map(styles_xml: &[u8]) -> HashMap<String, u8> {
         }
     }
     resolved
+}
+
+#[derive(Clone, Debug)]
+struct HeadingStyleIds {
+    normal: Option<String>,
+    h1: String,
+    h2: String,
+    h3: String,
+    h1_defined: bool,
+    h2_defined: bool,
+    h3_defined: bool,
+}
+
+impl Default for HeadingStyleIds {
+    fn default() -> Self {
+        Self {
+            normal: None,
+            h1: "Heading1".to_string(),
+            h2: "Heading2".to_string(),
+            h3: "Heading3".to_string(),
+            h1_defined: false,
+            h2_defined: false,
+            h3_defined: false,
+        }
+    }
+}
+
+impl HeadingStyleIds {
+    fn pstyle_for(&self, heading_level: u8) -> Option<&str> {
+        match heading_level {
+            0 => self.normal.as_deref(),
+            1 => Some(self.h1.as_str()),
+            2 => Some(self.h2.as_str()),
+            3 => Some(self.h3.as_str()),
+            _ => None,
+        }
+    }
+
+    fn needs_outline_fallback(&self, heading_level: u8) -> bool {
+        match heading_level {
+            1 => !self.h1_defined,
+            2 => !self.h2_defined,
+            3 => !self.h3_defined,
+            _ => false,
+        }
+    }
+}
+
+fn parse_heading_style_ids(styles_xml: Option<&[u8]>) -> HeadingStyleIds {
+    let mut out = HeadingStyleIds::default();
+    let Some(xml) = styles_xml else {
+        return out;
+    };
+
+    let mut reader = Reader::from_reader(xml);
+    reader.config_mut().trim_text(false);
+    let mut buf = Vec::new();
+    let mut cur_id: Option<String> = None;
+    let mut cur_is_default = false;
+    let mut cur_name: Option<String> = None;
+    let mut cur_outline: Option<u8> = None;
+
+    let mut fallback_h: [Option<String>; 3] = [None, None, None];
+    let mut exact_h: [Option<String>; 3] = [None, None, None];
+
+    let extract_val = |e: &BytesStart| -> Option<String> {
+        for attr in e.attributes().flatten() {
+            if attr.key.local_name().as_ref() == b"val" {
+                return Some(String::from_utf8_lossy(&attr.value).into_owned());
+            }
+        }
+        None
+    };
+    let extract_attr = |e: &BytesStart, key: &[u8]| -> Option<String> {
+        for attr in e.attributes().flatten() {
+            if attr.key.local_name().as_ref() == key {
+                return Some(String::from_utf8_lossy(&attr.value).into_owned());
+            }
+        }
+        None
+    };
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                if is_word_elem(&e.name(), b"style") {
+                    let is_para = extract_attr(&e, b"type")
+                        .map(|t| t == "paragraph")
+                        .unwrap_or(true);
+                    if is_para {
+                        cur_id = extract_attr(&e, b"styleId");
+                        cur_is_default = extract_attr(&e, b"default")
+                            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                            .unwrap_or(false);
+                        cur_name = None;
+                        cur_outline = None;
+                    } else {
+                        cur_id = None;
+                    }
+                } else if cur_id.is_some() {
+                    if is_word_elem(&e.name(), b"name") {
+                        cur_name = extract_val(&e);
+                    } else if is_word_elem(&e.name(), b"outlineLvl") {
+                        if let Some(lvl) = extract_val(&e).and_then(|v| v.parse::<u8>().ok()) {
+                            if lvl < 3 {
+                                cur_outline = Some(lvl + 1);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                if cur_id.is_some() {
+                    if is_word_elem(&e.name(), b"name") {
+                        cur_name = extract_val(&e);
+                    } else if is_word_elem(&e.name(), b"outlineLvl") {
+                        if let Some(lvl) = extract_val(&e).and_then(|v| v.parse::<u8>().ok()) {
+                            if lvl < 3 {
+                                cur_outline = Some(lvl + 1);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                if is_word_elem(&e.name(), b"style") {
+                    if let Some(id) = cur_id.take() {
+                        let name_lower = cur_name
+                            .as_deref()
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .unwrap_or_default();
+                        if cur_is_default
+                            || id.eq_ignore_ascii_case("Normal")
+                            || name_lower == "normal"
+                            || cur_name.as_deref().map(|s| s.trim() == "正文").unwrap_or(false)
+                        {
+                            if out.normal.is_none() || id.eq_ignore_ascii_case("Normal") {
+                                out.normal = Some(id.clone());
+                            }
+                        }
+                        if let Some(lvl) = cur_name
+                            .as_deref()
+                            .and_then(infer_heading_level_from_label)
+                            .filter(|&n| (1..=3).contains(&n))
+                        {
+                            let idx = (lvl - 1) as usize;
+                            let is_canonical = name_lower == format!("heading {}", lvl)
+                                || cur_name
+                                    .as_deref()
+                                    .map(|s| s.trim() == format!("标题 {}", lvl) || s.trim() == format!("标题{}", lvl))
+                                    .unwrap_or(false);
+                            if is_canonical || exact_h[idx].is_none() {
+                                exact_h[idx] = Some(id.clone());
+                            }
+                        } else if let Some(lvl) = cur_outline.filter(|&n| (1..=3).contains(&n)) {
+                            let idx = (lvl - 1) as usize;
+                            if fallback_h[idx].is_none() {
+                                fallback_h[idx] = Some(id.clone());
+                            }
+                        } else if let Some(lvl) =
+                            infer_heading_level_from_label(&id).filter(|&n| (1..=3).contains(&n))
+                        {
+                            let idx = (lvl - 1) as usize;
+                            if fallback_h[idx].is_none() {
+                                fallback_h[idx] = Some(id.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    if let Some(id) = exact_h[0].take().or_else(|| fallback_h[0].take()) {
+        out.h1 = id;
+        out.h1_defined = true;
+    }
+    if let Some(id) = exact_h[1].take().or_else(|| fallback_h[1].take()) {
+        out.h2 = id;
+        out.h2_defined = true;
+    }
+    if let Some(id) = exact_h[2].take().or_else(|| fallback_h[2].take()) {
+        out.h3 = id;
+        out.h3_defined = true;
+    }
+    out
 }
 
 /// Parts whose text the safe-edit view cannot show; surfaced as warnings
@@ -564,7 +755,7 @@ fn normalize_ooxml_align(raw: &str) -> Result<&'static str, String> {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct PatchTextData {
     text: String,
     font_family: Option<String>,
@@ -574,18 +765,61 @@ struct PatchTextData {
     underline: Option<bool>,
     color: Option<String>,
     align: Option<&'static str>,
+    heading_level: Option<u8>,
+    delete: bool,
+    preserve_self: bool,
+    insert_after: Vec<PatchTextData>,
+}
+
+impl PatchTextData {
+    fn has_ppr_edits(&self, heading_styles: &HeadingStyleIds) -> bool {
+        if self.align.is_some() {
+            return true;
+        }
+        if let Some(lvl) = self.heading_level {
+            if heading_styles.pstyle_for(lvl).is_some()
+                || heading_styles.needs_outline_fallback(lvl)
+            {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 struct PatchParaFrame {
-    #[allow(dead_code)] // paragraph id, kept for debugging
+    #[allow(dead_code)]
     id: usize,
     patch: Option<PatchTextData>,
     written: bool,
     first_text_rpr: Option<Vec<Event<'static>>>,
     has_ppr: bool,
     ppr_depth: usize,
-    jc_skip_depth: usize,
+    ppr_skip_depth: usize,
+    ppr_written_style: bool,
     ppr_written_align: bool,
+    ppr_written_outline: bool,
+}
+
+#[derive(Default, Clone, Copy)]
+struct ParaSafety {
+    tc_id: Option<usize>,
+    nested_in_para: bool,
+    has_nested_para: bool,
+    has_sect_pr: bool,
+    has_media: bool,
+}
+
+struct DocSafetyScan {
+    paras: HashMap<usize, ParaSafety>,
+    tc_para_counts: HashMap<usize, usize>,
+    body_top_para_count: usize,
+}
+
+struct PatchXmlOutcome {
+    xml: Vec<u8>,
+    physically_deleted: HashSet<usize>,
+    degraded_deletes: usize,
 }
 
 struct RunCapture {
@@ -738,24 +972,386 @@ fn write_jc_element(writer: &mut Writer<Cursor<Vec<u8>>>, jc: &str) -> Result<()
     writer.write_event(Event::Empty(el)).map_err(|e| e.to_string())
 }
 
-fn ensure_ppr_align_before_child(
+fn write_pstyle_element(
+    writer: &mut Writer<Cursor<Vec<u8>>>,
+    style_id: &str,
+) -> Result<(), String> {
+    let mut el = BytesStart::new("w:pStyle");
+    el.push_attribute(("w:val", style_id));
+    writer.write_event(Event::Empty(el)).map_err(|e| e.to_string())
+}
+
+fn write_outline_lvl_element(
+    writer: &mut Writer<Cursor<Vec<u8>>>,
+    heading_level: u8,
+) -> Result<(), String> {
+    if !(1..=3).contains(&heading_level) {
+        return Ok(());
+    }
+    let val = (heading_level - 1).to_string();
+    let mut el = BytesStart::new("w:outlineLvl");
+    el.push_attribute(("w:val", val.as_str()));
+    writer.write_event(Event::Empty(el)).map_err(|e| e.to_string())
+}
+
+fn write_ppr_pending_before_tail(
     writer: &mut Writer<Cursor<Vec<u8>>>,
     frame: &mut PatchParaFrame,
+    local: &[u8],
+    heading_styles: &HeadingStyleIds,
 ) -> Result<(), String> {
-    if !frame.has_ppr && !frame.ppr_written_align {
-        if let Some(jc) = frame.patch.as_ref().and_then(|p| p.align) {
-            writer
-                .write_event(Event::Start(BytesStart::new("w:pPr")))
-                .map_err(|e| e.to_string())?;
+    let Some(patch) = frame.patch.as_ref() else {
+        return Ok(());
+    };
+    let before_jc = matches!(
+        local,
+        b"textDirection"
+            | b"textAlignment"
+            | b"textboxTightWrap"
+            | b"outlineLvl"
+            | b"divId"
+            | b"cnfStyle"
+            | b"rPr"
+            | b"sectPr"
+            | b"pPrChange"
+    );
+    if before_jc && !frame.ppr_written_align {
+        if let Some(jc) = patch.align {
             write_jc_element(writer, jc)?;
-            writer
-                .write_event(Event::End(BytesEnd::new("w:pPr")))
-                .map_err(|e| e.to_string())?;
-            frame.has_ppr = true;
             frame.ppr_written_align = true;
         }
     }
+    let before_outline = matches!(
+        local,
+        b"divId" | b"cnfStyle" | b"rPr" | b"sectPr" | b"pPrChange"
+    );
+    if before_outline && !frame.ppr_written_outline {
+        if let Some(lvl) = patch.heading_level {
+            if heading_styles.needs_outline_fallback(lvl) {
+                write_outline_lvl_element(writer, lvl)?;
+                frame.ppr_written_outline = true;
+            }
+        }
+    }
     Ok(())
+}
+
+fn ensure_ppr_before_child(
+    writer: &mut Writer<Cursor<Vec<u8>>>,
+    frame: &mut PatchParaFrame,
+    heading_styles: &HeadingStyleIds,
+) -> Result<(), String> {
+    if frame.has_ppr {
+        return Ok(());
+    }
+    let Some(patch) = frame.patch.clone() else {
+        return Ok(());
+    };
+    if !patch.has_ppr_edits(heading_styles) {
+        return Ok(());
+    }
+    writer
+        .write_event(Event::Start(BytesStart::new("w:pPr")))
+        .map_err(|e| e.to_string())?;
+    if let Some(lvl) = patch.heading_level {
+        if let Some(style_id) = heading_styles.pstyle_for(lvl) {
+            write_pstyle_element(writer, style_id)?;
+        }
+        frame.ppr_written_style = true;
+    }
+    if let Some(jc) = patch.align {
+        write_jc_element(writer, jc)?;
+        frame.ppr_written_align = true;
+    }
+    if let Some(lvl) = patch.heading_level {
+        if heading_styles.needs_outline_fallback(lvl) {
+            write_outline_lvl_element(writer, lvl)?;
+            frame.ppr_written_outline = true;
+        }
+    }
+    writer
+        .write_event(Event::End(BytesEnd::new("w:pPr")))
+        .map_err(|e| e.to_string())?;
+    frame.has_ppr = true;
+    Ok(())
+}
+
+fn write_inserted_paragraph(
+    writer: &mut Writer<Cursor<Vec<u8>>>,
+    ins: &PatchTextData,
+    heading_styles: &HeadingStyleIds,
+) -> Result<(), String> {
+    writer
+        .write_event(Event::Start(BytesStart::new("w:p")))
+        .map_err(|e| e.to_string())?;
+
+    let mut effective = ins.clone();
+    if let Some(lvl) = ins.heading_level {
+        if (1..=3).contains(&lvl) && heading_styles.needs_outline_fallback(lvl) {
+            if effective.bold.is_none() {
+                effective.bold = Some(true);
+            }
+            if effective.font_size.is_none() {
+                effective.font_size = Some(match lvl {
+                    1 => 16.0,
+                    2 => 14.0,
+                    _ => 12.0,
+                });
+            }
+        }
+    }
+
+    if effective.has_ppr_edits(heading_styles) {
+        writer
+            .write_event(Event::Start(BytesStart::new("w:pPr")))
+            .map_err(|e| e.to_string())?;
+        if let Some(lvl) = effective.heading_level {
+            if let Some(style_id) = heading_styles.pstyle_for(lvl) {
+                write_pstyle_element(writer, style_id)?;
+            }
+        }
+        if let Some(jc) = effective.align {
+            write_jc_element(writer, jc)?;
+        }
+        if let Some(lvl) = effective.heading_level {
+            if heading_styles.needs_outline_fallback(lvl) {
+                write_outline_lvl_element(writer, lvl)?;
+            }
+        }
+        writer
+            .write_event(Event::End(BytesEnd::new("w:pPr")))
+            .map_err(|e| e.to_string())?;
+    }
+
+    write_new_text_run(writer, &effective, &None)?;
+    writer
+        .write_event(Event::End(BytesEnd::new("w:p")))
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn write_inserted_paragraphs(
+    writer: &mut Writer<Cursor<Vec<u8>>>,
+    inserts: &[PatchTextData],
+    heading_styles: &HeadingStyleIds,
+) -> Result<(), String> {
+    for ins in inserts {
+        write_inserted_paragraph(writer, ins, heading_styles)?;
+    }
+    Ok(())
+}
+
+fn scan_paragraph_safety(xml_bytes: &[u8]) -> Result<DocSafetyScan, String> {
+    struct ScanPara {
+        id: usize,
+        tc_id: Option<usize>,
+        nested_in_para: bool,
+        has_nested_para: bool,
+        has_sect_pr: bool,
+        has_media: bool,
+        ppr_depth: usize,
+    }
+
+    let mut reader = Reader::from_reader(xml_bytes);
+    reader.config_mut().trim_text(false);
+    let mut buf = Vec::new();
+    let mut next_id = 0usize;
+    let mut next_tc_id = 0usize;
+    let mut tc_stack: Vec<usize> = Vec::new();
+    let mut para_stack: Vec<ScanPara> = Vec::new();
+    let mut paras: HashMap<usize, ParaSafety> = HashMap::new();
+    let mut tc_para_counts: HashMap<usize, usize> = HashMap::new();
+    let mut body_top_para_count = 0usize;
+    let mut fallback_depth = 0usize;
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let local = e.name().local_name();
+                if fallback_depth > 0 {
+                    if local.as_ref() == b"Fallback" {
+                        fallback_depth += 1;
+                    }
+                    buf.clear();
+                    continue;
+                }
+                if local.as_ref() == b"Fallback" {
+                    fallback_depth = 1;
+                } else if is_word_elem(&e.name(), b"tc") {
+                    let tc = next_tc_id;
+                    next_tc_id += 1;
+                    tc_stack.push(tc);
+                } else if is_word_elem(&e.name(), b"p") {
+                    if let Some(parent) = para_stack.last_mut() {
+                        parent.has_nested_para = true;
+                    }
+                    let id = next_id;
+                    next_id += 1;
+                    let nested = !para_stack.is_empty();
+                    let tc_id = if nested { None } else { tc_stack.last().copied() };
+                    if !nested {
+                        if let Some(tc) = tc_id {
+                            *tc_para_counts.entry(tc).or_insert(0) += 1;
+                        } else {
+                            body_top_para_count += 1;
+                        }
+                    }
+                    para_stack.push(ScanPara {
+                        id,
+                        tc_id,
+                        nested_in_para: nested,
+                        has_nested_para: false,
+                        has_sect_pr: false,
+                        has_media: false,
+                        ppr_depth: 0,
+                    });
+                } else if let Some(top) = para_stack.last_mut() {
+                    if top.ppr_depth > 0 {
+                        if is_word_elem(&e.name(), b"sectPr") {
+                            top.has_sect_pr = true;
+                        }
+                        top.ppr_depth += 1;
+                    } else if is_word_elem(&e.name(), b"pPr") {
+                        top.ppr_depth = 1;
+                    } else if matches!(local.as_ref(), b"drawing" | b"pict" | b"object") {
+                        top.has_media = true;
+                    }
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let local = e.name().local_name();
+                if fallback_depth > 0 {
+                    buf.clear();
+                    continue;
+                }
+                if is_word_elem(&e.name(), b"p") {
+                    if let Some(parent) = para_stack.last_mut() {
+                        parent.has_nested_para = true;
+                    }
+                    let id = next_id;
+                    next_id += 1;
+                    let nested = !para_stack.is_empty();
+                    let tc_id = if nested { None } else { tc_stack.last().copied() };
+                    if !nested {
+                        if let Some(tc) = tc_id {
+                            *tc_para_counts.entry(tc).or_insert(0) += 1;
+                        } else {
+                            body_top_para_count += 1;
+                        }
+                    }
+                    paras.insert(
+                        id,
+                        ParaSafety {
+                            tc_id,
+                            nested_in_para: nested,
+                            has_nested_para: false,
+                            has_sect_pr: false,
+                            has_media: false,
+                        },
+                    );
+                } else if let Some(top) = para_stack.last_mut() {
+                    if top.ppr_depth > 0 && is_word_elem(&e.name(), b"sectPr") {
+                        top.has_sect_pr = true;
+                    } else if matches!(local.as_ref(), b"drawing" | b"pict" | b"object") {
+                        top.has_media = true;
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                let local = e.name().local_name();
+                if fallback_depth > 0 {
+                    if local.as_ref() == b"Fallback" {
+                        fallback_depth -= 1;
+                    }
+                } else if is_word_elem(&e.name(), b"p") {
+                    if let Some(done) = para_stack.pop() {
+                        paras.insert(
+                            done.id,
+                            ParaSafety {
+                                tc_id: done.tc_id,
+                                nested_in_para: done.nested_in_para,
+                                has_nested_para: done.has_nested_para,
+                                has_sect_pr: done.has_sect_pr,
+                                has_media: done.has_media,
+                            },
+                        );
+                    }
+                } else if is_word_elem(&e.name(), b"tc") {
+                    tc_stack.pop();
+                } else if let Some(top) = para_stack.last_mut() {
+                    if top.ppr_depth > 0 {
+                        top.ppr_depth -= 1;
+                    }
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(format!("扫描 document.xml 结构失败: {}", e)),
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    Ok(DocSafetyScan {
+        paras,
+        tc_para_counts,
+        body_top_para_count,
+    })
+}
+
+fn decide_physically_deleted(
+    scan: &DocSafetyScan,
+    updates: &HashMap<usize, PatchTextData>,
+) -> (HashSet<usize>, usize) {
+    let mut delete_ids: Vec<usize> = updates
+        .iter()
+        .filter(|(_, p)| p.delete)
+        .map(|(&id, _)| id)
+        .collect();
+    delete_ids.sort_unstable();
+
+    let mut tc_remaining = scan.tc_para_counts.clone();
+    let total_body_inserts: usize = updates
+        .iter()
+        .filter(|(id, _)| {
+            scan.paras
+                .get(id)
+                .map(|s| !s.nested_in_para && s.tc_id.is_none())
+                .unwrap_or(false)
+        })
+        .map(|(_, p)| p.insert_after.len())
+        .sum();
+    let mut body_remaining = scan.body_top_para_count + total_body_inserts;
+
+    let mut accepted = HashSet::new();
+    let mut degraded = 0usize;
+
+    for id in delete_ids {
+        let Some(safety) = scan.paras.get(&id) else {
+            degraded += 1;
+            continue;
+        };
+        if safety.nested_in_para || safety.has_nested_para || safety.has_sect_pr || safety.has_media
+        {
+            degraded += 1;
+            continue;
+        }
+        if let Some(tc_id) = safety.tc_id {
+            let count = tc_remaining.entry(tc_id).or_insert(0);
+            if *count > 1 {
+                *count -= 1;
+                accepted.insert(id);
+            } else {
+                degraded += 1;
+            }
+        } else if body_remaining > 1 {
+            body_remaining -= 1;
+            accepted.insert(id);
+        } else {
+            degraded += 1;
+        }
+    }
+
+    (accepted, degraded)
 }
 
 fn write_new_text_run(
@@ -874,25 +1470,50 @@ fn replay_run(
 /// In-place XML patcher with a paragraph stack. Untouched paragraphs pass
 /// through event-for-event; a patched paragraph keeps its <w:pPr>, the first
 /// text run's <w:rPr>, and media runs (drawing/pict/object) with their old
-/// text nodes stripped.
+/// text nodes stripped, while supporting safe paragraph insertion/deletion
+/// and heading style switching.
+#[allow(dead_code)] // kept for existing unit tests without custom styles.xml
 fn patch_document_xml_bytes(
     xml_bytes: &[u8],
     updates: &HashMap<usize, PatchTextData>,
 ) -> Result<Vec<u8>, String> {
+    patch_document_xml_bytes_with_styles(xml_bytes, updates, &HeadingStyleIds::default())
+        .map(|o| o.xml)
+}
+
+fn patch_document_xml_bytes_with_styles(
+    xml_bytes: &[u8],
+    updates: &HashMap<usize, PatchTextData>,
+    heading_styles: &HeadingStyleIds,
+) -> Result<PatchXmlOutcome, String> {
+    let scan = scan_paragraph_safety(xml_bytes)?;
+    let (physically_deleted, degraded_deletes) = decide_physically_deleted(&scan, updates);
+
     let mut reader = Reader::from_reader(xml_bytes);
     reader.config_mut().trim_text(false);
     let mut writer = Writer::new(Cursor::new(Vec::new()));
     let mut buf = Vec::new();
 
     let mut next_id = 0usize;
-    let mut para_stack: Vec<PatchParaFrame> = Vec::new();
+    struct ParaWithInserts {
+        frame: PatchParaFrame,
+        post_insert: Vec<PatchTextData>,
+    }
+    let mut para_stack: Vec<ParaWithInserts> = Vec::new();
     let mut capture: Option<RunCapture> = None;
     let mut fallback_depth = 0usize;
+    let mut skip_para_depth = 0usize;
+    let mut skip_para_id: Option<usize> = None;
 
     loop {
         let ev = reader.read_event_into(&mut buf);
         match ev {
             Ok(Event::Start(e)) => {
+                if skip_para_depth > 0 {
+                    skip_para_depth += 1;
+                    buf.clear();
+                    continue;
+                }
                 let local = e.name().local_name();
                 if fallback_depth > 0 {
                     if local.as_ref() == b"Fallback" {
@@ -932,43 +1553,88 @@ fn patch_document_xml_bytes(
                     }
                     cap.events.push(Event::Start(e.into_owned()));
                 } else if is_word_elem(&e.name(), b"p") {
+                    let id = next_id;
+                    next_id += 1;
+                    if physically_deleted.contains(&id) {
+                        skip_para_depth = 1;
+                        skip_para_id = Some(id);
+                        buf.clear();
+                        continue;
+                    }
                     if para_stack.len() >= MAX_PARA_DEPTH {
                         return Err("文档段落嵌套过深，已中止保存".to_string());
                     }
-                    para_stack.push(PatchParaFrame {
-                        id: next_id,
-                        patch: updates.get(&next_id).cloned(),
-                        written: false,
-                        first_text_rpr: None,
-                        has_ppr: false,
-                        ppr_depth: 0,
-                        jc_skip_depth: 0,
-                        ppr_written_align: false,
+                    if let Some(outer) = para_stack.last_mut() {
+                        if outer.frame.patch.is_some() {
+                            ensure_ppr_before_child(&mut writer, &mut outer.frame, heading_styles)?;
+                        }
+                    }
+                    let (self_patch, post_insert) = match updates.get(&id) {
+                        Some(raw) => {
+                            if !para_stack.is_empty() && !raw.insert_after.is_empty() {
+                                return Err(
+                                    "暂不支持在嵌套容器段落后直接插入段落，已中止保存（未改动原文件）。"
+                                        .to_string(),
+                                );
+                            }
+                            let inserts = raw.insert_after.clone();
+                            let active_patch = if raw.preserve_self && !raw.delete {
+                                None
+                            } else {
+                                let mut eff = raw.clone();
+                                if eff.delete {
+                                    eff.text.clear();
+                                }
+                                Some(eff)
+                            };
+                            (active_patch, inserts)
+                        }
+                        None => (None, Vec::new()),
+                    };
+                    para_stack.push(ParaWithInserts {
+                        frame: PatchParaFrame {
+                            id,
+                            patch: self_patch,
+                            written: false,
+                            first_text_rpr: None,
+                            has_ppr: false,
+                            ppr_depth: 0,
+                            ppr_skip_depth: 0,
+                            ppr_written_style: false,
+                            ppr_written_align: false,
+                            ppr_written_outline: false,
+                        },
+                        post_insert,
                     });
-                    next_id += 1;
                     writer.write_event(Event::Start(e)).map_err(|e| e.to_string())?;
                 } else if para_stack
                     .last()
-                    .map(|f| f.ppr_depth > 0)
+                    .map(|p| p.frame.ppr_depth > 0)
                     .unwrap_or(false)
                 {
-                    let frame = para_stack.last_mut().expect("frame checked");
-                    if frame.jc_skip_depth > 0 {
-                        frame.jc_skip_depth += 1;
+                    let frame = &mut para_stack.last_mut().expect("frame checked").frame;
+                    if frame.ppr_skip_depth > 0 {
+                        frame.ppr_skip_depth += 1;
                     } else if frame.ppr_depth == 1
-                        && is_word_elem(&e.name(), b"jc")
-                        && frame.patch.as_ref().and_then(|p| p.align).is_some()
+                        && ((is_word_elem(&e.name(), b"jc")
+                            && frame.patch.as_ref().and_then(|p| p.align).is_some())
+                            || ((is_word_elem(&e.name(), b"pStyle")
+                                || is_word_elem(&e.name(), b"outlineLvl"))
+                                && frame
+                                    .patch
+                                    .as_ref()
+                                    .and_then(|p| p.heading_level)
+                                    .is_some()))
                     {
-                        frame.jc_skip_depth = 1;
+                        frame.ppr_skip_depth = 1;
                     } else {
-                        if frame.ppr_depth == 1
-                            && matches!(local.as_ref(), b"rPr" | b"sectPr")
-                            && !frame.ppr_written_align
-                        {
-                            if let Some(jc) = frame.patch.as_ref().and_then(|p| p.align) {
-                                write_jc_element(&mut writer, jc)?;
-                                frame.ppr_written_align = true;
-                            }
+                        if frame.ppr_depth == 1 {
+                            write_ppr_pending_before_tail(
+                                &mut writer,
+                                frame,
+                                local.as_ref(),
+                                heading_styles,
+                            )?;
                         }
                         frame.ppr_depth += 1;
                         writer.write_event(Event::Start(e)).map_err(|e| e.to_string())?;
@@ -976,18 +1642,27 @@ fn patch_document_xml_bytes(
                 } else if is_word_elem(&e.name(), b"pPr")
                     && para_stack
                         .last()
-                        .map(|f| f.patch.is_some() && !f.has_ppr)
+                        .map(|p| p.frame.patch.is_some() && !p.frame.has_ppr)
                         .unwrap_or(false)
                 {
-                    let frame = para_stack.last_mut().expect("frame checked");
+                    let frame = &mut para_stack.last_mut().expect("frame checked").frame;
                     frame.has_ppr = true;
                     frame.ppr_depth = 1;
                     writer.write_event(Event::Start(e)).map_err(|e| e.to_string())?;
+                    if let Some(lvl) = frame.patch.as_ref().and_then(|p| p.heading_level) {
+                        if let Some(style_id) = heading_styles.pstyle_for(lvl) {
+                            write_pstyle_element(&mut writer, style_id)?;
+                        }
+                        frame.ppr_written_style = true;
+                    }
                 } else if is_word_elem(&e.name(), b"r")
-                    && para_stack.last().map(|f| f.patch.is_some()).unwrap_or(false)
+                    && para_stack
+                        .last()
+                        .map(|p| p.frame.patch.is_some())
+                        .unwrap_or(false)
                 {
-                    if let Some(frame) = para_stack.last_mut() {
-                        ensure_ppr_align_before_child(&mut writer, frame)?;
+                    if let Some(entry) = para_stack.last_mut() {
+                        ensure_ppr_before_child(&mut writer, &mut entry.frame, heading_styles)?;
                     }
                     capture = Some(RunCapture {
                         depth: 1,
@@ -1000,15 +1675,19 @@ fn patch_document_xml_bytes(
                         media_depth: 0,
                     });
                 } else {
-                    if let Some(frame) = para_stack.last_mut() {
-                        if frame.patch.is_some() {
-                            ensure_ppr_align_before_child(&mut writer, frame)?;
+                    if let Some(entry) = para_stack.last_mut() {
+                        if entry.frame.patch.is_some() {
+                            ensure_ppr_before_child(&mut writer, &mut entry.frame, heading_styles)?;
                         }
                     }
                     writer.write_event(Event::Start(e)).map_err(|e| e.to_string())?;
                 }
             }
             Ok(Event::Empty(e)) => {
+                if skip_para_depth > 0 {
+                    buf.clear();
+                    continue;
+                }
                 let local = e.name().local_name();
                 if fallback_depth > 0 {
                     writer.write_event(Event::Empty(e)).map_err(|e| e.to_string())?;
@@ -1025,83 +1704,133 @@ fn patch_document_xml_bytes(
                     cap.events.push(Event::Empty(e.into_owned()));
                 } else if para_stack
                     .last()
-                    .map(|f| f.ppr_depth > 0)
+                    .map(|p| p.frame.ppr_depth > 0)
                     .unwrap_or(false)
                 {
-                    let frame = para_stack.last_mut().expect("frame checked");
-                    if frame.jc_skip_depth > 0 {
-                        // skip child empty inside stripped <w:jc>
+                    let frame = &mut para_stack.last_mut().expect("frame checked").frame;
+                    if frame.ppr_skip_depth > 0 {
+                        // skip child empty inside stripped element
                     } else if frame.ppr_depth == 1
-                        && is_word_elem(&e.name(), b"jc")
-                        && frame.patch.as_ref().and_then(|p| p.align).is_some()
+                        && ((is_word_elem(&e.name(), b"jc")
+                            && frame.patch.as_ref().and_then(|p| p.align).is_some())
+                            || ((is_word_elem(&e.name(), b"pStyle")
+                                || is_word_elem(&e.name(), b"outlineLvl"))
+                                && frame
+                                    .patch
+                                    .as_ref()
+                                    .and_then(|p| p.heading_level)
+                                    .is_some()))
                     {
-                        // strip existing <w:jc/>; will emit new one
+                        // strip existing tag; new value emitted at canonical slot
                     } else {
-                        if frame.ppr_depth == 1
-                            && matches!(local.as_ref(), b"rPr" | b"sectPr")
-                            && !frame.ppr_written_align
-                        {
-                            if let Some(jc) = frame.patch.as_ref().and_then(|p| p.align) {
-                                write_jc_element(&mut writer, jc)?;
-                                frame.ppr_written_align = true;
-                            }
+                        if frame.ppr_depth == 1 {
+                            write_ppr_pending_before_tail(
+                                &mut writer,
+                                frame,
+                                local.as_ref(),
+                                heading_styles,
+                            )?;
                         }
                         writer.write_event(Event::Empty(e)).map_err(|e| e.to_string())?;
                     }
                 } else if is_word_elem(&e.name(), b"pPr")
                     && para_stack
                         .last()
-                        .map(|f| f.patch.is_some() && !f.has_ppr)
+                        .map(|p| p.frame.patch.is_some() && !p.frame.has_ppr)
                         .unwrap_or(false)
                 {
-                    let frame = para_stack.last_mut().expect("frame checked");
-                    frame.has_ppr = true;
-                    if let Some(jc) = frame.patch.as_ref().and_then(|p| p.align) {
-                        writer
-                            .write_event(Event::Start(BytesStart::new("w:pPr")))
-                            .map_err(|e| e.to_string())?;
-                        write_jc_element(&mut writer, jc)?;
-                        writer
-                            .write_event(Event::End(BytesEnd::new("w:pPr")))
-                            .map_err(|e| e.to_string())?;
-                        frame.ppr_written_align = true;
+                    let frame = &mut para_stack.last_mut().expect("frame checked").frame;
+                    if frame
+                        .patch
+                        .as_ref()
+                        .map(|p| p.has_ppr_edits(heading_styles))
+                        .unwrap_or(false)
+                    {
+                        ensure_ppr_before_child(&mut writer, frame, heading_styles)?;
                     } else {
+                        frame.has_ppr = true;
                         writer.write_event(Event::Empty(e)).map_err(|e| e.to_string())?;
                     }
                 } else if is_word_elem(&e.name(), b"p") {
-                    // Empty paragraph: if it was edited, expand it.
                     let id = next_id;
                     next_id += 1;
-                    if let Some(patch) = updates.get(&id) {
-                        writer
-                            .write_event(Event::Start(BytesStart::new("w:p")))
-                            .map_err(|e| e.to_string())?;
-                        if let Some(jc) = patch.align {
+                    if physically_deleted.contains(&id) {
+                        if let Some(patch) = updates.get(&id) {
+                            if para_stack.is_empty() && !patch.insert_after.is_empty() {
+                                write_inserted_paragraphs(
+                                    &mut writer,
+                                    &patch.insert_after,
+                                    heading_styles,
+                                )?;
+                            }
+                        }
+                    } else if let Some(raw_patch) = updates.get(&id) {
+                        if !para_stack.is_empty() && !raw_patch.insert_after.is_empty() {
+                            return Err(
+                                "暂不支持在嵌套容器段落后直接插入段落，已中止保存（未改动原文件）。"
+                                    .to_string(),
+                            );
+                        }
+                        if raw_patch.preserve_self && !raw_patch.delete {
+                            writer.write_event(Event::Empty(e)).map_err(|e| e.to_string())?;
+                        } else {
+                            let mut patch = raw_patch.clone();
+                            if patch.delete {
+                                patch.text.clear();
+                            }
                             writer
-                                .write_event(Event::Start(BytesStart::new("w:pPr")))
+                                .write_event(Event::Start(BytesStart::new("w:p")))
                                 .map_err(|e| e.to_string())?;
-                            write_jc_element(&mut writer, jc)?;
+                            if patch.has_ppr_edits(heading_styles) {
+                                writer
+                                    .write_event(Event::Start(BytesStart::new("w:pPr")))
+                                    .map_err(|e| e.to_string())?;
+                                if let Some(lvl) = patch.heading_level {
+                                    if let Some(style_id) = heading_styles.pstyle_for(lvl) {
+                                        write_pstyle_element(&mut writer, style_id)?;
+                                    }
+                                }
+                                if let Some(jc) = patch.align {
+                                    write_jc_element(&mut writer, jc)?;
+                                }
+                                if let Some(lvl) = patch.heading_level {
+                                    if heading_styles.needs_outline_fallback(lvl) {
+                                        write_outline_lvl_element(&mut writer, lvl)?;
+                                    }
+                                }
+                                writer
+                                    .write_event(Event::End(BytesEnd::new("w:pPr")))
+                                    .map_err(|e| e.to_string())?;
+                            }
+                            write_new_text_run(&mut writer, &patch, &None)?;
                             writer
-                                .write_event(Event::End(BytesEnd::new("w:pPr")))
+                                .write_event(Event::End(BytesEnd::new("w:p")))
                                 .map_err(|e| e.to_string())?;
                         }
-                        write_new_text_run(&mut writer, patch, &None)?;
-                        writer
-                            .write_event(Event::End(BytesEnd::new("w:p")))
-                            .map_err(|e| e.to_string())?;
+                        if para_stack.is_empty() && !raw_patch.insert_after.is_empty() {
+                            write_inserted_paragraphs(
+                                &mut writer,
+                                &raw_patch.insert_after,
+                                heading_styles,
+                            )?;
+                        }
                     } else {
                         writer.write_event(Event::Empty(e)).map_err(|e| e.to_string())?;
                     }
                 } else {
-                    if let Some(frame) = para_stack.last_mut() {
-                        if frame.patch.is_some() {
-                            ensure_ppr_align_before_child(&mut writer, frame)?;
+                    if let Some(entry) = para_stack.last_mut() {
+                        if entry.frame.patch.is_some() {
+                            ensure_ppr_before_child(&mut writer, &mut entry.frame, heading_styles)?;
                         }
                     }
                     writer.write_event(Event::Empty(e)).map_err(|e| e.to_string())?;
                 }
             }
             Ok(Event::Text(e)) => {
+                if skip_para_depth > 0 {
+                    buf.clear();
+                    continue;
+                }
                 if let Some(cap) = capture.as_mut() {
                     if cap.in_rpr {
                         cap.captured_rpr.push(Event::Text(e.clone().into_owned()));
@@ -1109,15 +1838,33 @@ fn patch_document_xml_bytes(
                     cap.events.push(Event::Text(e.into_owned()));
                 } else if para_stack
                     .last()
-                    .map(|f| f.jc_skip_depth > 0)
+                    .map(|p| p.frame.ppr_skip_depth > 0)
                     .unwrap_or(false)
                 {
-                    // skip text inside stripped <w:jc>
+                    // skip text inside stripped <w:pPr> child
                 } else {
                     writer.write_event(Event::Text(e)).map_err(|e| e.to_string())?;
                 }
             }
             Ok(Event::End(e)) => {
+                if skip_para_depth > 0 {
+                    skip_para_depth -= 1;
+                    if skip_para_depth == 0 {
+                        if let Some(del_id) = skip_para_id.take() {
+                            if let Some(patch) = updates.get(&del_id) {
+                                if para_stack.is_empty() && !patch.insert_after.is_empty() {
+                                    write_inserted_paragraphs(
+                                        &mut writer,
+                                        &patch.insert_after,
+                                        heading_styles,
+                                    )?;
+                                }
+                            }
+                        }
+                    }
+                    buf.clear();
+                    continue;
+                }
                 let local = e.name().local_name();
                 if fallback_depth > 0 {
                     if local.as_ref() == b"Fallback" {
@@ -1140,9 +1887,10 @@ fn patch_document_xml_bytes(
                     cap.depth -= 1;
                     if cap.depth == 0 {
                         let cap = capture.take().expect("capture checked");
-                        let frame = para_stack
+                        let frame = &mut para_stack
                             .last_mut()
-                            .ok_or_else(|| "document.xml 结构异常：段落外出现 run".to_string())?;
+                            .ok_or_else(|| "document.xml 结构异常：段落外出现 run".to_string())?
+                            .frame;
                         if cap.has_text
                             && frame.first_text_rpr.is_none()
                             && !cap.captured_rpr.is_empty()
@@ -1168,42 +1916,62 @@ fn patch_document_xml_bytes(
                     }
                 } else if para_stack
                     .last()
-                    .map(|f| f.ppr_depth > 0)
+                    .map(|p| p.frame.ppr_depth > 0)
                     .unwrap_or(false)
                 {
-                    let frame = para_stack.last_mut().expect("frame checked");
-                    if frame.jc_skip_depth > 0 {
-                        frame.jc_skip_depth -= 1;
+                    let frame = &mut para_stack.last_mut().expect("frame checked").frame;
+                    if frame.ppr_skip_depth > 0 {
+                        frame.ppr_skip_depth -= 1;
                     } else {
-                        if frame.ppr_depth == 1 && !frame.ppr_written_align {
-                            if let Some(jc) = frame.patch.as_ref().and_then(|p| p.align) {
-                                write_jc_element(&mut writer, jc)?;
-                                frame.ppr_written_align = true;
-                            }
+                        if frame.ppr_depth == 1 {
+                            write_ppr_pending_before_tail(
+                                &mut writer,
+                                frame,
+                                b"pPrChange",
+                                heading_styles,
+                            )?;
                         }
                         frame.ppr_depth -= 1;
                         writer.write_event(Event::End(e)).map_err(|e| e.to_string())?;
                     }
                 } else if is_word_elem(&e.name(), b"p") {
-                    if let Some(mut frame) = para_stack.pop() {
-                        if let Some(patch) = frame.patch.clone() {
-                            if !frame.written {
-                                ensure_ppr_align_before_child(&mut writer, &mut frame)?;
+                    let popped = para_stack.pop();
+                    if let Some(mut entry) = popped {
+                        if let Some(patch) = entry.frame.patch.clone() {
+                            if !entry.frame.written {
+                                ensure_ppr_before_child(
+                                    &mut writer,
+                                    &mut entry.frame,
+                                    heading_styles,
+                                )?;
                                 write_new_text_run(
                                     &mut writer,
                                     &patch,
-                                    &frame.first_text_rpr,
+                                    &entry.frame.first_text_rpr,
                                 )?;
                             }
                         }
+                        writer.write_event(Event::End(e)).map_err(|e| e.to_string())?;
+                        if para_stack.is_empty() && !entry.post_insert.is_empty() {
+                            write_inserted_paragraphs(
+                                &mut writer,
+                                &entry.post_insert,
+                                heading_styles,
+                            )?;
+                        }
+                    } else {
+                        writer.write_event(Event::End(e)).map_err(|e| e.to_string())?;
                     }
-                    writer.write_event(Event::End(e)).map_err(|e| e.to_string())?;
                 } else {
                     writer.write_event(Event::End(e)).map_err(|e| e.to_string())?;
                 }
             }
             Ok(Event::Eof) => break,
             Ok(other) => {
+                if skip_para_depth > 0 {
+                    buf.clear();
+                    continue;
+                }
                 if let Some(cap) = capture.as_mut() {
                     cap.events.push(other.into_owned());
                 } else {
@@ -1215,7 +1983,11 @@ fn patch_document_xml_bytes(
         buf.clear();
     }
 
-    Ok(writer.into_inner().into_inner())
+    Ok(PatchXmlOutcome {
+        xml: writer.into_inner().into_inner(),
+        physically_deleted,
+        degraded_deletes,
+    })
 }
 
 fn attr_value(e: &BytesStart, name: &[u8]) -> Option<String> {
@@ -1972,6 +2744,76 @@ fn normalize_newlines(text: &str) -> String {
 text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_validated_patch_fields(
+    text: &str,
+    font_family: &Option<String>,
+    font_size: Option<f64>,
+    bold: Option<bool>,
+    italic: Option<bool>,
+    underline: Option<bool>,
+    color: &Option<String>,
+    align: &Option<String>,
+    heading_level: Option<u8>,
+    delete: bool,
+    preserve_self: bool,
+    insert_after: Vec<PatchTextData>,
+    label: &str,
+    removed_controls: &mut usize,
+) -> Result<PatchTextData, String> {
+    if text.chars().count() > MAX_BLOCK_TEXT_CHARS {
+        return Err(format!("{} 文本过长", label));
+    }
+    if let Some(lvl) = heading_level {
+        if lvl > 3 {
+            return Err("标题级别仅支持 正文(0) 或 标题 1-3".to_string());
+        }
+    }
+    let ff = match font_family {
+        Some(f) => {
+            let trimmed = f.trim();
+            if trimmed.chars().count() > 128 {
+                return Err("字体名称过长".to_string());
+            }
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(sanitize_xml_text(trimmed).0)
+            }
+        }
+        None => None,
+    };
+    let fsize = match font_size {
+        Some(sz) if sz.is_finite() && (6.0..=96.0).contains(&sz) => Some(sz),
+        Some(_) => return Err("字号范围应在 6-96pt 之间".to_string()),
+        None => None,
+    };
+    let col = match color {
+        Some(c) if !c.trim().is_empty() => Some(normalize_hex_rgb(c)?),
+        _ => None,
+    };
+    let al = match align {
+        Some(a) if !a.trim().is_empty() => Some(normalize_ooxml_align(a)?),
+        _ => None,
+    };
+    let (clean, removed) = sanitize_xml_text(&normalize_newlines(text));
+    *removed_controls += removed;
+    Ok(PatchTextData {
+        text: clean,
+        font_family: ff,
+        font_size: fsize,
+        bold,
+        italic,
+        underline,
+        color: col,
+        align: al,
+        heading_level,
+        delete,
+        preserve_self,
+        insert_after,
+    })
+}
+
 fn patch_docx_blocks_inner(req: PatchDocxRequest) -> Result<WordDocumentData, String> {
 let src_path = validate_path_with_ext(&req.source_docx_path, &["docx"])?;
 let target_path = validate_path_with_ext(&req.target_path, &["docx"])?;
@@ -1981,6 +2823,11 @@ check_not_externally_modified(&target_path, req.expected_modified_ms, req.force_
 if req.updates.len() > MAX_BLOCKS {
 return Err("修改段落数量超过上限".to_string());
 }
+const MAX_INSERTED_BLOCKS: usize = 2000;
+let total_inserts: usize = req.updates.iter().map(|u| u.insert_after.len()).sum();
+if total_inserts > MAX_INSERTED_BLOCKS {
+return Err("单次新增段落数量超过上限".to_string());
+}
 // Validate the source package and every update id *before* writing.
 let entries = validate_zip_package(&src_path)?;
 let names: HashSet<&str> = entries.iter().map(|e| e.name.as_str()).collect();
@@ -1989,68 +2836,73 @@ return Err("源文件不是有效的.docx 文档，已中止保存（未改动�
 }
 let source_xml = read_document_xml(&src_path)?;
 let source_blocks = parse_blocks_from_document_xml(&source_xml)?.blocks;
-let valid_ids: HashSet<usize> = source_blocks.iter().map(|b| b.id).collect();
+let source_text_map: HashMap<usize, &str> = source_blocks
+    .iter()
+    .map(|b| (b.id, b.text.as_str()))
+    .collect();
+let heading_styles =
+    parse_heading_style_ids(read_styles_xml_optional(&src_path).as_deref());
 
 let mut update_map: HashMap<usize, PatchTextData> = HashMap::new();
 let mut removed_controls = 0usize;
 for update in &req.updates {
-if!valid_ids.contains(&update.id) {
-return Err(format!(
-"段落编号 {} 不存在（文档共 {} 段），已中止保存（未改动原文件）",
-update.id,
-source_blocks.len()
-));
-}
-if update.text.chars().count() > MAX_BLOCK_TEXT_CHARS {
-return Err(format!("段落 {} 文本过长", update.id + 1));
-}
-let font_family = match &update.font_family {
-    Some(f) => {
-        let trimmed = f.trim();
-        if trimmed.chars().count() > 128 {
-            return Err("字体名称过长".to_string());
-        }
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(sanitize_xml_text(trimmed).0)
-        }
+    let Some(&orig_text) = source_text_map.get(&update.id) else {
+        return Err(format!(
+            "段落编号 {} 不存在（文档共 {} 段），已中止保存（未改动原文件）",
+            update.id,
+            source_blocks.len()
+        ));
+    };
+    let mut parsed_inserts = Vec::with_capacity(update.insert_after.len());
+    for (idx, ins) in update.insert_after.iter().enumerate() {
+        parsed_inserts.push(build_validated_patch_fields(
+            &ins.text,
+            &ins.font_family,
+            ins.font_size,
+            ins.bold,
+            ins.italic,
+            ins.underline,
+            &ins.color,
+            &ins.align,
+            ins.heading_level,
+            false,
+            false,
+            Vec::new(),
+            &format!("新增段落 {}.{}", update.id + 1, idx + 1),
+            &mut removed_controls,
+        )?);
     }
-    None => None,
-};
-let font_size = match update.font_size {
-    Some(sz) if sz.is_finite() && (6.0..=96.0).contains(&sz) => Some(sz),
-    Some(_) => return Err("字号范围应在 6-96pt 之间".to_string()),
-    None => None,
-};
-let color = match &update.color {
-    Some(c) if !c.trim().is_empty() => Some(normalize_hex_rgb(c)?),
-    _ => None,
-};
-let align = match &update.align {
-    Some(a) if !a.trim().is_empty() => Some(normalize_ooxml_align(a)?),
-    _ => None,
-};
-let (clean, removed) = sanitize_xml_text(&normalize_newlines(&update.text));
-removed_controls += removed;
-if update_map
-    .insert(
-        update.id,
-        PatchTextData {
-            text: clean,
-            font_family,
-            font_size,
-            bold: update.bold,
-            italic: update.italic,
-            underline: update.underline,
-            color,
-            align,
-        },
-    )
-    .is_some()
-{
-return Err(format!("段落编号 {} 重复提交", update.id));
-}
+    let label = format!("段落 {}", update.id + 1);
+    let mut data = build_validated_patch_fields(
+        &update.text,
+        &update.font_family,
+        update.font_size,
+        update.bold,
+        update.italic,
+        update.underline,
+        &update.color,
+        &update.align,
+        update.heading_level,
+        update.delete,
+        false,
+        parsed_inserts,
+        &label,
+        &mut removed_controls,
+    )?;
+    data.preserve_self = !data.delete
+        && data.text == orig_text
+        && data.font_family.is_none()
+        && data.font_size.is_none()
+        && data.bold.is_none()
+        && data.italic.is_none()
+        && data.underline.is_none()
+        && data.color.is_none()
+        && data.align.is_none()
+        && data.heading_level.is_none();
+
+    if update_map.insert(update.id, data).is_some() {
+        return Err(format!("段落编号 {} 重复提交", update.id));
+    }
 }
 
 let mut warnings: Vec<String> = Vec::new();
@@ -2085,6 +2937,8 @@ stripped_by_part.insert(rels_source_part(&entry_name), stripped);
 }
 
 let (mut tmp_guard, tmp_file) = TempFileGuard::create_next_to(&target_path, "docx")?;
+let mut physically_deleted = HashSet::new();
+let mut degraded_deletes = 0usize;
 {
 let src_file = File::open(&src_path).map_err(|e| format!("打开源.docx 失败: {}", e))?;
 let mut archive =
@@ -2112,10 +2966,12 @@ let options = SimpleFileOptions::default().compression_method(method);
 let data = read_limited(&mut entry, MAX_ZIP_ENTRY_BYTES, &entry_name)?;
 let lower = entry_name.to_ascii_lowercase();
 let out_data = if entry_name == "word/document.xml" {
-let patched = patch_document_xml_bytes(&data, &update_map)?;
+let outcome = patch_document_xml_bytes_with_styles(&data, &update_map, &heading_styles)?;
+physically_deleted = outcome.physically_deleted;
+degraded_deletes = outcome.degraded_deletes;
 match stripped_by_part.get(&entry_name) {
-Some(stripped) => strip_dangling_rel_refs(&patched, stripped)?,
-None => patched,
+Some(stripped) => strip_dangling_rel_refs(&outcome.xml, stripped)?,
+None => outcome.xml,
 }
 } else if lower.ends_with(".rels") {
 filter_rels_xml(&data, &mut warnings)?.0
@@ -2138,25 +2994,53 @@ let finished = zip_out.finish().map_err(|e| e.to_string())?;
 finished.sync_all().map_err(|e| format!("同步临时文档失败: {}", e))?;
 }
 
+if degraded_deletes > 0 {
+warnings.push(format!(
+"有 {} 处受保护段落（含图片、分节符或表格唯一段落）仅清空了文字，未删除段落结构以防损坏文档。",
+degraded_deletes
+));
+}
+
 // Verify the patched package before it replaces anything.
 validate_zip_package(&tmp_guard.path)
 .map_err(|e| format!("保存前校验失败，已中止（未改动原文件）: {}", e))?;
 let patched_xml = read_document_xml(&tmp_guard.path)?;
 let patched_blocks = parse_blocks_from_document_xml(&patched_xml)?.blocks;
-let patched_map: HashMap<usize, &str> = patched_blocks
-.iter()
-.map(|b| (b.id, b.text.as_str()))
-.collect();
-for (id, expected) in &update_map {
-match patched_map.get(id) {
-Some(actual) if *actual == expected.text.as_str() => {}
-_ => {
-return Err(format!(
-"保存前校验发现段落 {} 修改未正确写入，已中止保存（未改动原文件）",
-id + 1
-));
+
+let mut expected_texts: Vec<String> = Vec::with_capacity(source_blocks.len() + total_inserts);
+for src in &source_blocks {
+    if !physically_deleted.contains(&src.id) {
+        if let Some(patch) = update_map.get(&src.id) {
+            if patch.delete {
+                expected_texts.push(String::new());
+            } else {
+                expected_texts.push(patch.text.clone());
+            }
+        } else {
+            expected_texts.push(src.text.clone());
+        }
+    }
+    if let Some(patch) = update_map.get(&src.id) {
+        for ins in &patch.insert_after {
+            expected_texts.push(ins.text.clone());
+        }
+    }
 }
+let expected_capped = expected_texts.len().min(MAX_BLOCKS);
+if patched_blocks.len() != expected_capped {
+    return Err("保存前校验发现段落增删数量不一致，已中止保存（未改动原文件）".to_string());
 }
+for (idx, (actual, expected)) in patched_blocks
+    .iter()
+    .zip(expected_texts.iter().take(MAX_BLOCKS))
+    .enumerate()
+{
+    if actual.text != *expected {
+        return Err(format!(
+            "保存前校验发现第 {} 段修改未正确写入，已中止保存（未改动原文件）",
+            idx + 1
+        ));
+    }
 }
 
 if let Some(w) = atomic_replace(&tmp_guard.path, &target_path)? {
@@ -2473,7 +3357,7 @@ run_blocking(move || create_docx_inner(req)).await
 mod tests {
 use super::*;
 use crate::commands::common::unique_test_dir;
-use crate::models::{CreateDocxBlock, PatchBlockUpdate};
+use crate::models::{CreateDocxBlock, InsertDocxBlock, PatchBlockUpdate};
 
 #[test]
 fn docx_patch_preserves_drawing_node_and_style() {
@@ -2497,13 +3381,7 @@ map.insert(
     0usize,
     PatchTextData {
         text: "新通知标题".to_string(),
-        font_family: None,
-        font_size: None,
-        bold: None,
-        italic: None,
-        underline: None,
-        color: None,
-        align: None,
+        ..Default::default()
     },
 );
 let patched = patch_document_xml_bytes(xml.as_bytes(), &map).expect("patch xml");
@@ -2538,13 +3416,7 @@ map.insert(
     2usize,
     PatchTextData {
         text: "改后第二段".to_string(),
-        font_family: None,
-        font_size: None,
-        bold: None,
-        italic: None,
-        underline: None,
-        color: None,
-        align: None,
+        ..Default::default()
     },
 );
 let patched = patch_document_xml_bytes(xml.as_bytes(), &map).expect("patch");
@@ -2588,13 +3460,7 @@ target_path: path_str.clone(),
 updates: vec![PatchBlockUpdate {
 id: 1,
 text: "各位同事，本周五16:00提前下班。\u{0}".to_string(),
-font_family: None,
-font_size: None,
-bold: None,
-italic: None,
-underline: None,
-color: None,
-align: None,
+..Default::default()
 }],
 expected_modified_ms: None,
 force_overwrite: false,
@@ -2610,13 +3476,7 @@ target_path: path_str.clone(),
 updates: vec![PatchBlockUpdate {
 id: 999,
 text: "x".to_string(),
-font_family: None,
-font_size: None,
-bold: None,
-italic: None,
-underline: None,
-color: None,
-align: None,
+..Default::default()
 }],
 expected_modified_ms: None,
 force_overwrite: false,
@@ -2641,13 +3501,7 @@ map.insert(
     0usize,
     PatchTextData {
         text: "新正文".to_string(),
-        font_family: None,
-        font_size: None,
-        bold: None,
-        italic: None,
-        underline: None,
-        color: None,
-        align: None,
+        ..Default::default()
     },
 );
 let patched = patch_document_xml_bytes(xml.as_bytes(), &map).expect("patch");
@@ -2736,11 +3590,7 @@ fn docx_patch_updates_font_family_and_size_while_preserving_media() {
             text: "已换字体正文".to_string(),
             font_family: Some("宋体".to_string()),
             font_size: Some(14.5),
-            bold: None,
-            italic: None,
-            underline: None,
-            color: None,
-            align: None,
+            ..Default::default()
         },
     );
     let patched = patch_document_xml_bytes(xml.as_bytes(), &map).expect("patch font");
@@ -2780,19 +3630,16 @@ fn docx_patch_updates_rich_formatting_and_align_while_preserving_media() {
             underline: Some(true),
             color: Some("DC2626".to_string()),
             align: Some("center"),
+            ..Default::default()
         },
     );
     map.insert(
         1usize,
         PatchTextData {
             text: "居中正文".to_string(),
-            font_family: None,
-            font_size: None,
             bold: Some(false),
-            italic: None,
-            underline: None,
-            color: None,
             align: Some("both"),
+            ..Default::default()
         },
     );
     let patched = patch_document_xml_bytes(xml.as_bytes(), &map).expect("patch rich");
@@ -2877,6 +3724,248 @@ fn docx_create_supports_rich_formatting_and_heading_levels() {
     assert!(doc_str.contains(r#"<w:jc w:val="both"/>"#), "{}", doc_str);
     assert!(doc_str.contains(r#"<w:color w:val="1D4ED8"/>"#), "{}", doc_str);
     assert!(doc_str.contains(r#"<w:u w:val="single"/>"#), "{}", doc_str);
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn docx_patch_inserts_deletes_and_switches_heading_levels_safely() {
+    let styles_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:style w:type="paragraph" w:default="1" w:styleId="a"><w:name w:val="Normal"/></w:style>
+  <w:style w:type="paragraph" w:styleId="1"><w:name w:val="heading 1"/><w:pPr><w:outlineLvl w:val="0"/></w:pPr></w:style>
+  <w:style w:type="paragraph" w:styleId="2"><w:name w:val="heading 2"/><w:pPr><w:outlineLvl w:val="1"/></w:pPr></w:style>
+  <w:style w:type="paragraph" w:styleId="3"><w:name w:val="heading 3"/><w:pPr><w:outlineLvl w:val="2"/></w:pPr></w:style>
+</w:styles>"#;
+
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:body>
+  <w:p><w:r><w:b/><w:t>多格式</w:t></w:r><w:r><w:t>原段</w:t></w:r></w:p>
+  <w:p><w:r><w:t>待删旧段</w:t></w:r></w:p>
+  <w:p><w:pPr><w:pStyle w:val="1"/><w:spacing w:after="100"/></w:pPr><w:r><w:t>将被改成二级或正文</w:t></w:r></w:p>
+</w:body>
+</w:document>"#;
+
+    let heading_styles = parse_heading_style_ids(Some(styles_xml));
+    assert_eq!(heading_styles.normal.as_deref(), Some("a"));
+    assert_eq!(heading_styles.h1, "1");
+    assert_eq!(heading_styles.h2, "2");
+
+    let mut updates = HashMap::new();
+    // Anchor 0: untouched self + insert_after two new paragraphs (1 heading + 1 body)
+    updates.insert(
+        0usize,
+        PatchTextData {
+            text: "多格式原段".to_string(),
+            preserve_self: true,
+            insert_after: vec![
+                PatchTextData {
+                    text: "新插入标题".to_string(),
+                    heading_level: Some(2),
+                    ..Default::default()
+                },
+                PatchTextData {
+                    text: "新插入正文".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+    );
+    // Paragraph 1: deleted + trailing insertion
+    updates.insert(
+        1usize,
+        PatchTextData {
+            delete: true,
+            insert_after: vec![PatchTextData {
+                text: "替补段".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+    );
+    // Paragraph 2: switched from Heading 1 ("1") to Normal ("a") while preserving spacing
+    updates.insert(
+        2usize,
+        PatchTextData {
+            text: "已是普通正文".to_string(),
+            heading_level: Some(0),
+            ..Default::default()
+        },
+    );
+
+    let outcome =
+        patch_document_xml_bytes_with_styles(doc_xml.as_bytes(), &updates, &heading_styles)
+            .expect("structural patch");
+    assert!(outcome.physically_deleted.contains(&1));
+    assert_eq!(outcome.degraded_deletes, 0);
+
+    let out = String::from_utf8(outcome.xml.clone()).unwrap();
+    // Multi-run <w:r><w:b/> preserved on untouched anchor 0
+    assert!(out.contains("<w:r><w:b/><w:t>多格式</w:t></w:r>"), "{}", out);
+    assert!(!out.contains("待删旧段"), "{}", out);
+    assert!(out.contains(r#"<w:pStyle w:val="2"/>"#), "{}", out);
+    assert!(out.contains(r#"<w:pStyle w:val="a"/>"#), "{}", out);
+    assert!(out.contains(r#"<w:spacing w:after="100"/>"#), "{}", out);
+
+    let outline_map = parse_styles_outline_map(styles_xml);
+    let reparsed = parse_blocks_from_document_xml_with_styles(&outcome.xml, &outline_map)
+        .expect("reparse");
+    let texts: Vec<&str> = reparsed.blocks.iter().map(|b| b.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        vec!["多格式原段", "新插入标题", "新插入正文", "替补段", "已是普通正文"]
+    );
+    assert_eq!(reparsed.blocks[1].outline_level, Some(2));
+    assert_eq!(reparsed.blocks[4].outline_level, None);
+}
+
+#[test]
+fn docx_patch_protects_sectpr_media_and_sole_table_cell_paragraph_on_delete() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:body>
+  <w:p><w:r><w:t>普通可删段</w:t></w:r></w:p>
+  <w:p><w:pPr><w:sectPr/></w:pPr><w:r><w:t>含分节符段</w:t></w:r></w:p>
+  <w:p><w:r><w:t>图旁文字</w:t></w:r><w:r><w:drawing><w:inline/></w:drawing></w:r></w:p>
+  <w:tbl><w:tr>
+    <w:tc><w:p><w:r><w:t>单元格第一段</w:t></w:r></w:p><w:p><w:r><w:t>单元格第二段</w:t></w:r></w:p></w:tc>
+  </w:tr></w:tbl>
+</w:body>
+</w:document>"#;
+
+    let mut updates = HashMap::new();
+    for id in 0..=4 {
+        updates.insert(
+            id,
+            PatchTextData {
+                delete: true,
+                ..Default::default()
+            },
+        );
+    }
+
+    let outcome = patch_document_xml_bytes_with_styles(
+        xml.as_bytes(),
+        &updates,
+        &HeadingStyleIds::default(),
+    )
+    .expect("safe delete patch");
+
+    // 0 (ordinary) and 3 (first of 2 cell paras) physically deleted;
+    // 1 (sectPr), 2 (drawing), and 4 (last remaining cell para) degraded to clearing text!
+    assert!(outcome.physically_deleted.contains(&0));
+    assert!(outcome.physically_deleted.contains(&3));
+    assert!(!outcome.physically_deleted.contains(&1));
+    assert!(!outcome.physically_deleted.contains(&2));
+    assert!(!outcome.physically_deleted.contains(&4));
+    assert_eq!(outcome.degraded_deletes, 3);
+
+    let out = String::from_utf8(outcome.xml.clone()).unwrap();
+    assert!(!out.contains("普通可删段"));
+    assert!(!out.contains("含分节符段"));
+    assert!(!out.contains("图旁文字"));
+    assert!(!out.contains("单元格第一段"));
+    assert!(!out.contains("单元格第二段"));
+    assert!(out.contains("<w:sectPr/>"), "sectPr must survive: {}", out);
+    assert!(out.contains("<w:drawing>"), "drawing must survive: {}", out);
+
+    let reparsed = parse_blocks_from_document_xml(&outcome.xml).expect("reparse");
+    // 3 surviving blocks (sectPr para, media para, sole remaining table cell para)
+    assert_eq!(reparsed.blocks.len(), 3);
+    assert_eq!(reparsed.blocks[2].kind, "table_cell");
+}
+
+#[test]
+fn docx_patch_blocks_inner_roundtrip_with_insert_delete_and_heading() {
+    let tmp_dir = unique_test_dir("docx_structural_roundtrip");
+    let path = tmp_dir.join("roundtrip.docx");
+    let path_str = path.to_string_lossy().into_owned();
+
+    let created = create_docx_inner(CreateDocxRequest {
+        target_path: path_str.clone(),
+        title: None,
+        blocks: vec![
+            CreateDocxBlock {
+                text: "第一段".to_string(),
+                is_heading: false,
+                heading_level: None,
+                font_family: None,
+                font_size: None,
+                bold: None,
+                italic: None,
+                underline: None,
+                color: None,
+                align: None,
+            },
+            CreateDocxBlock {
+                text: "将被删掉".to_string(),
+                is_heading: false,
+                heading_level: None,
+                font_family: None,
+                font_size: None,
+                bold: None,
+                italic: None,
+                underline: None,
+                color: None,
+                align: None,
+            },
+            CreateDocxBlock {
+                text: "将变标题".to_string(),
+                is_heading: false,
+                heading_level: None,
+                font_family: None,
+                font_size: None,
+                bold: None,
+                italic: None,
+                underline: None,
+                color: None,
+                align: None,
+            },
+        ],
+        expected_modified_ms: None,
+        force_overwrite: false,
+    })
+    .expect("create");
+    assert_eq!(created.blocks.len(), 3);
+
+    let updated = patch_docx_blocks_inner(PatchDocxRequest {
+        source_docx_path: path_str.clone(),
+        target_path: path_str.clone(),
+        updates: vec![
+            PatchBlockUpdate {
+                id: 0,
+                text: "第一段".to_string(),
+                insert_after: vec![InsertDocxBlock {
+                    text: "新增二级标题".to_string(),
+                    heading_level: Some(2),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            PatchBlockUpdate {
+                id: 1,
+                text: String::new(),
+                delete: true,
+                ..Default::default()
+            },
+            PatchBlockUpdate {
+                id: 2,
+                text: "已变一级标题".to_string(),
+                heading_level: Some(1),
+                ..Default::default()
+            },
+        ],
+        expected_modified_ms: None,
+        force_overwrite: false,
+    })
+    .expect("patch roundtrip");
+
+    let texts: Vec<&str> = updated.blocks.iter().map(|b| b.text.as_str()).collect();
+    assert_eq!(texts, vec!["第一段", "新增二级标题", "已变一级标题"]);
+    let levels: Vec<Option<u8>> = updated.blocks.iter().map(|b| b.outline_level).collect();
+    assert_eq!(levels, vec![None, Some(2), Some(1)]);
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }

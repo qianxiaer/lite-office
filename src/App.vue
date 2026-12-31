@@ -521,10 +521,9 @@ function handleNewWord() {
     source_format: "docx",
     mode: "new_doc",
     docx_base64: null,
-    // Empty text: placeholders are display-only and never written to disk.
+    // Start with one clean blank Normal paragraph like Word/WPS.
     blocks: [
-      { id: 0, kind: "paragraph", text: "", style_hint: "Heading1" },
-      { id: 1, kind: "paragraph", text: "", style_hint: "Normal" },
+      { id: 0, kind: "paragraph", text: "", style_hint: "Normal", outline_level: null },
     ],
     working_docx_path: null,
   };

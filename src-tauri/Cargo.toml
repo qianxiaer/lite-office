@@ -1,6 +1,6 @@
 [package]
 name = "lite-office"
-version = "0.1.17"
+version = "0.1.18"
 description = "LiteOffice - 轻量本地 Excel / Word 办公工具"
 authors = ["LiteOffice"]
 edition = "2021"

@@ -31,16 +31,16 @@ const resolvedKind = computed<DocKind>(() => {
 const palette = computed(() => {
   switch (resolvedKind.value) {
     case "excel":
-      return { primary: "#15803d", soft: "#dcfce7", fold: "#bbf7d0", badge: "X", fontSize: 7.4 };
+      return { primary: "#15803d", fold: "#e2e8f0", badge: "X", fontSize: 7.4, dy: 2.6 };
     case "csv":
-      return { primary: "#0d9488", soft: "#ccfbf1", fold: "#99f6e4", badge: "CSV", fontSize: 5.5 };
+      return { primary: "#0d9488", fold: "#e2e8f0", badge: "CSV", fontSize: 4.7, dy: 1.7 };
     case "ppt":
-      return { primary: "#c2410c", soft: "#ffedd5", fold: "#fed7aa", badge: "P", fontSize: 7.4 };
+      return { primary: "#ea580c", fold: "#e2e8f0", badge: "P", fontSize: 7.4, dy: 2.6 };
     case "markdown":
-      return { primary: "#334155", soft: "#e2e8f0", fold: "#cbd5e1", badge: "MD", fontSize: 6.2 };
+      return { primary: "#1e293b", fold: "#e2e8f0", badge: "MD", fontSize: 5.7, dy: 2.0 };
     case "word":
     default:
-      return { primary: "#1d4ed8", soft: "#dbeafe", fold: "#bfdbfe", badge: "W", fontSize: 7.2 };
+      return { primary: "#2563eb", fold: "#e2e8f0", badge: "W", fontSize: 7.1, dy: 2.5 };
   }
 });
 </script>
@@ -55,52 +55,67 @@ const palette = computed(() => {
     class="file-type-icon"
     aria-hidden="true"
   >
-    <!-- Folded paper sheet -->
+    <!-- Folded Fluent paper sheet (shifted right so left floating badge overlaps cleanly) -->
     <path
-      d="M4.5 2.5C4.5 1.95 4.95 1.5 5.5 1.5H14.2L19.5 6.8V21.5C19.5 22.05 19.05 22.5 18.5 22.5H5.5C4.95 22.5 4.5 22.05 4.5 21.5V2.5Z"
+      d="M7 1.8H16.4L21.8 7.2V21.2C21.8 21.8 21.3 22.2 20.7 22.2H7C6.4 22.2 5.9 21.8 5.9 21.2V2.8C5.9 2.2 6.4 1.8 7 1.8Z"
       fill="#ffffff"
-      stroke="#94a3b8"
-      stroke-width="1.2"
+      stroke="#cbd5e1"
+      stroke-width="1"
     />
     <!-- Folded corner -->
-    <path d="M14.2 1.5V6.8H19.5Z" :fill="palette.fold" stroke="#94a3b8" stroke-width="1" stroke-linejoin="round" />
+    <path
+      d="M16.4 1.8V7.2H21.8Z"
+      :fill="palette.fold"
+      stroke="#cbd5e1"
+      stroke-width="0.9"
+      stroke-linejoin="round"
+    />
 
-    <!-- Type-specific upper motif -->
+    <!-- Right-side document content motif -->
     <template v-if="resolvedKind === 'excel'">
-      <rect x="6.6" y="4.5" width="6.2" height="5.2" rx="0.6" :fill="palette.soft" :stroke="palette.primary" stroke-width="0.9" />
-      <line x1="9.7" y1="4.5" x2="9.7" y2="9.7" :stroke="palette.primary" stroke-width="0.8" />
-      <line x1="6.6" y1="7.1" x2="12.8" y2="7.1" :stroke="palette.primary" stroke-width="0.8" />
+      <rect x="13.4" y="8.6" width="2.8" height="2.2" rx="0.5" fill="#86efac" />
+      <rect x="16.9" y="8.6" width="2.8" height="2.2" rx="0.5" fill="#86efac" />
+      <rect x="13.4" y="11.6" width="2.8" height="2.2" rx="0.5" fill="#bbf7d0" />
+      <rect x="16.9" y="11.6" width="2.8" height="2.2" rx="0.5" fill="#bbf7d0" />
+      <rect x="13.4" y="14.6" width="2.8" height="2.2" rx="0.5" fill="#dcfce7" />
+      <rect x="16.9" y="14.6" width="2.8" height="2.2" rx="0.5" fill="#dcfce7" />
     </template>
     <template v-else-if="resolvedKind === 'csv'">
-      <rect x="6.6" y="4.6" width="6.2" height="1.4" rx="0.4" :fill="palette.primary" />
-      <rect x="6.6" y="6.8" width="6.2" height="1.2" rx="0.4" :fill="palette.primary" opacity="0.65" />
-      <rect x="6.6" y="8.8" width="4.8" height="1.2" rx="0.4" :fill="palette.primary" opacity="0.45" />
+      <rect x="13.5" y="8.9" width="2.8" height="1.6" rx="0.8" fill="#5eead4" />
+      <rect x="17.0" y="8.9" width="2.8" height="1.6" rx="0.8" fill="#5eead4" />
+      <rect x="13.5" y="11.8" width="2.8" height="1.6" rx="0.8" fill="#99f6e4" />
+      <rect x="17.0" y="11.8" width="2.8" height="1.6" rx="0.8" fill="#99f6e4" />
+      <rect x="13.5" y="14.7" width="2.8" height="1.6" rx="0.8" fill="#ccfbf1" />
+      <rect x="17.0" y="14.7" width="2.8" height="1.6" rx="0.8" fill="#ccfbf1" />
     </template>
     <template v-else-if="resolvedKind === 'ppt'">
-      <rect x="6.6" y="4.5" width="6.4" height="5.2" rx="0.8" :fill="palette.soft" :stroke="palette.primary" stroke-width="0.9" />
-      <rect x="7.8" y="6.7" width="1.1" height="2.2" :fill="palette.primary" />
-      <rect x="9.4" y="5.6" width="1.1" height="3.3" :fill="palette.primary" />
-      <rect x="11.0" y="7.3" width="1.1" height="1.6" :fill="palette.primary" />
+      <rect x="13.3" y="8.8" width="6.5" height="6.8" rx="1.1" fill="#ffedd5" />
+      <rect x="14.2" y="12.2" width="1.2" height="2.4" rx="0.3" fill="#fb923c" />
+      <rect x="15.9" y="10.4" width="1.2" height="4.2" rx="0.3" fill="#ea580c" />
+      <rect x="17.6" y="11.3" width="1.2" height="3.3" rx="0.3" fill="#fb923c" />
     </template>
     <template v-else-if="resolvedKind === 'markdown'">
-      <rect x="6.6" y="4.7" width="5.2" height="1.4" rx="0.5" fill="#0f766e" />
-      <rect x="6.6" y="7.1" width="6.8" height="1.1" rx="0.4" fill="#64748b" />
-      <rect x="6.6" y="9.0" width="5.6" height="1.1" rx="0.4" fill="#64748b" />
+      <rect x="13.4" y="8.7" width="5.2" height="1.7" rx="0.6" fill="#14b8a6" />
+      <rect x="13.4" y="11.6" width="6.4" height="1.3" rx="0.5" fill="#cbd5e1" />
+      <rect x="13.4" y="13.9" width="6.4" height="1.3" rx="0.5" fill="#cbd5e1" />
+      <rect x="13.4" y="16.2" width="4.5" height="1.3" rx="0.5" fill="#cbd5e1" />
     </template>
     <template v-else>
-      <rect x="6.6" y="4.6" width="5.4" height="1.4" rx="0.4" :fill="palette.primary" />
-      <rect x="6.6" y="6.9" width="6.8" height="1.1" rx="0.4" fill="#64748b" />
-      <rect x="6.6" y="8.8" width="6.0" height="1.1" rx="0.4" fill="#64748b" />
+      <rect x="13.4" y="8.8" width="6.4" height="1.4" rx="0.5" fill="#94a3b8" />
+      <rect x="13.4" y="11.4" width="6.4" height="1.4" rx="0.5" fill="#cbd5e1" />
+      <rect x="13.4" y="14.0" width="6.4" height="1.4" rx="0.5" fill="#cbd5e1" />
+      <rect x="13.4" y="16.6" width="4.8" height="1.4" rx="0.5" fill="#cbd5e1" />
     </template>
 
-    <!-- Bottom colored format badge -->
-    <rect x="5.4" y="12.2" width="13.2" height="8.6" rx="1.8" :fill="palette.primary" />
+    <!-- Soft floating shadow + rounded left brand badge -->
+    <rect x="1.8" y="7.4" width="11.6" height="10.8" rx="2.5" fill="rgba(15, 23, 42, 0.16)" />
+    <rect x="1.2" y="6.6" width="11.6" height="10.8" rx="2.5" :fill="palette.primary" />
     <text
-      x="12"
-      y="18.6"
+      x="7.0"
+      :y="12.0 + palette.dy"
       text-anchor="middle"
       fill="#ffffff"
-      font-family="Arial, sans-serif"
+      font-family="Segoe UI, Arial, sans-serif"
       font-weight="800"
       :font-size="palette.fontSize"
       letter-spacing="-0.2"
