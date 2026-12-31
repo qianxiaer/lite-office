@@ -270,6 +270,16 @@ pub struct PatchBlockUpdate {
     pub font_family: Option<String>,
     #[serde(default)]
     pub font_size: Option<f64>,
+    #[serde(default)]
+    pub bold: Option<bool>,
+    #[serde(default)]
+    pub italic: Option<bool>,
+    #[serde(default)]
+    pub underline: Option<bool>,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub align: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -289,9 +299,21 @@ pub struct CreateDocxBlock {
     #[serde(default)]
     pub is_heading: bool,
     #[serde(default)]
+    pub heading_level: Option<u8>,
+    #[serde(default)]
     pub font_family: Option<String>,
     #[serde(default)]
     pub font_size: Option<f64>,
+    #[serde(default)]
+    pub bold: Option<bool>,
+    #[serde(default)]
+    pub italic: Option<bool>,
+    #[serde(default)]
+    pub underline: Option<bool>,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub align: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

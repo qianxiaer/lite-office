@@ -151,13 +151,24 @@ export interface PatchBlockUpdate {
   text: string;
   font_family?: string | null;
   font_size?: number | null;
+  bold?: boolean | null;
+  italic?: boolean | null;
+  underline?: boolean | null;
+  color?: string | null;
+  align?: "left" | "center" | "right" | "justify" | null;
 }
 
 export interface CreateDocxBlock {
   text: string;
   is_heading: boolean;
+  heading_level?: number | null;
   font_family?: string | null;
   font_size?: number | null;
+  bold?: boolean | null;
+  italic?: boolean | null;
+  underline?: boolean | null;
+  color?: string | null;
+  align?: "left" | "center" | "right" | "justify" | null;
 }
 
 export interface SystemFontItem {

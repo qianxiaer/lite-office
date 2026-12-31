@@ -22,6 +22,7 @@ const emit = defineEmits<{
   (e: "refresh-printers"): void;
   (e: "confirm-print"): void;
   (e: "excel-scale-resolved", scale: number): void;
+  (e: "total-pages", total: number): void;
 }>();
 
 const localCfg = ref<PrintConfig>({ ...props.modelValue });
@@ -64,8 +65,13 @@ const parsedRange = computed(() =>
 );
 
 const isFlowEstimated = computed(() => {
-  const k = props.previewPayload?.kind;
-  return k === "excel" || k === "markdown" || k === "word_draft";
+  const p = props.previewPayload;
+  if (!p) return false;
+  if (p.kind === "excel" || p.kind === "markdown" || p.kind === "word_draft") return true;
+  if (p.kind === "word_docx") {
+    return previewTotalPages.value > Math.max(1, p.sectionHtmls.length);
+  }
+  return false;
 });
 
 const summaryText = computed(() => {
@@ -158,7 +164,7 @@ function handlePrint() {
           :payload="previewPayload"
           :config="localCfg"
           :doc-title="docTitle"
-          @total-pages="previewTotalPages = $event"
+          @total-pages="previewTotalPages = $event; emit('total-pages', $event)"
           @quick-update="onQuickUpdate"
           @excel-scale-resolved="emit('excel-scale-resolved', $event)"
         />
@@ -292,7 +298,7 @@ function handlePrint() {
               {{ parsedRange.error }}
             </p>
             <p v-if="isFlowEstimated && pageRangeMode === 'custom'" class="hint-text">
-              提示：表格/Markdown 为估算分页，建议同时在系统打印窗口核对最终页码。
+              提示：流式文档（表格/Word/Markdown）为估算分页，如需打印指定页码建议同时在系统打印窗口核对最终页码。
             </p>
             <label class="checkbox-row" style="margin-top: 6px">
               <input

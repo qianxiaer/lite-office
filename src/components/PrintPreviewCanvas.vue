@@ -17,6 +17,7 @@ import {
   type ExcelPrintCell,
   type ExcelPrintPreviewPayload,
   type PrintPreviewPayload,
+  type WordDocxPrintPreviewPayload,
 } from "../utils/printLayout";
 import { fontFamilyToCss } from "../utils/fonts";
 import PptSlideRenderer from "./PptSlideRenderer.vue";
@@ -51,6 +52,9 @@ const excelOverflowPct = ref(0);
 const resolvedExcelScale = ref(1);
 const markdownHtmlPages = ref<string[]>([]);
 const wordDraftPages = ref<Array<Array<{ text: string; isHeading: boolean }>>>([]);
+const wordDocxPages = ref<string[]>([]);
+let lastWordMeasurePayload: WordDocxPrintPreviewPayload | null = null;
+let lastWordMeasureKey = "";
 
 const paper = computed(() => getPaperMetrics(props.config));
 
@@ -130,7 +134,9 @@ const totalPages = computed(() => {
   const p = props.payload;
   if (!p) return 1;
   if (p.kind === "ppt") return Math.max(1, p.slides.length);
-  if (p.kind === "word_docx") return Math.max(1, p.sectionHtmls.length);
+  if (p.kind === "word_docx") {
+    return Math.max(1, wordDocxPages.value.length || p.sectionHtmls.length);
+  }
   if (p.kind === "excel") return Math.max(1, excelRowPages.value.length);
   if (p.kind === "markdown") return Math.max(1, markdownHtmlPages.value.length);
   if (p.kind === "word_draft") return Math.max(1, wordDraftPages.value.length);
@@ -160,10 +166,28 @@ function isPageSelected(pageNum: number): boolean {
   return parsedRange.value.pages.has(pageNum);
 }
 
+const isWordFlowSplit = computed(() => {
+  const p = props.payload;
+  return Boolean(
+    p?.kind === "word_docx" &&
+      wordDocxPages.value.length > Math.max(1, p.sectionHtmls.length)
+  );
+});
+
 const isEstimatedPagination = computed(() => {
   const k = props.payload?.kind;
-  return k === "excel" || k === "markdown" || k === "word_draft";
+  return (
+    k === "excel" ||
+    k === "markdown" ||
+    k === "word_draft" ||
+    isWordFlowSplit.value
+  );
 });
+
+function shouldRenderWordPage(pageNum: number): boolean {
+  if (totalPages.value <= 20) return true;
+  return Math.abs(pageNum - currentViewPage.value) <= 5;
+}
 
 const pptLandscapeAdvice = computed(() => {
   if (props.payload?.kind !== "ppt") return false;
@@ -241,13 +265,32 @@ async function recomputePagination() {
   const p = props.payload;
   if (!p) return;
 
-  if (p.kind === "ppt" || p.kind === "word_docx") {
+  if (p.kind === "ppt") {
     excelOverflowPct.value = 0;
     return;
   }
 
   const maxH = paper.value.innerHeightPx;
   const maxW = paper.value.innerWidthPx;
+
+  if (p.kind === "word_docx") {
+    excelOverflowPct.value = 0;
+    const measureKey = `${p.sectionHtmls.length}:${Math.round(maxW)}:${Math.round(maxH)}`;
+    if (lastWordMeasurePayload === p && lastWordMeasureKey === measureKey) {
+      return;
+    }
+    if (lastWordMeasurePayload !== p) {
+      wordDocxPages.value = [];
+    }
+    lastWordMeasurePayload = p;
+    lastWordMeasureKey = measureKey;
+    await nextTick();
+    if (props.payload !== p) return;
+    const host = measureHostEl.value;
+    if (!host) return;
+    measureWordDocx(host, p, maxH);
+    return;
+  }
 
   if (p.kind === "excel") {
     const initial = computeExcelPrintScale(p.colWidths, p.rowHeights || [], props.config);
@@ -438,6 +481,278 @@ function measureWordDraft(
   wordDraftPages.value = pages;
 }
 
+function formatAttrTag(tag: string, el: Element | null, extraClass?: string): string {
+  const attrs: string[] = [];
+  let hasClass = false;
+  if (el) {
+    for (const a of Array.from(el.attributes)) {
+      if (a.name === "class") {
+        hasClass = true;
+        const cls = extraClass ? `${a.value} ${extraClass}`.trim() : a.value;
+        attrs.push(`class="${cls.replace(/"/g, "&quot;")}"`);
+      } else {
+        attrs.push(`${a.name}="${a.value.replace(/"/g, "&quot;")}"`);
+      }
+    }
+  }
+  if (!hasClass && extraClass) {
+    attrs.push(`class="${extraClass}"`);
+  }
+  return `<${tag}${attrs.length ? " " + attrs.join(" ") : ""}>`;
+}
+
+function splitTableForPrint(
+  table: HTMLTableElement,
+  bodyMaxH: number,
+  wrapPage: (chunks: string[]) => string,
+  pages: string[],
+  currentChunks: string[],
+  usedH: number,
+  prevMb: number
+): { currentChunks: string[]; usedH: number; prevMb: number } {
+  const tRect = table.getBoundingClientRect();
+  const tCs = window.getComputedStyle(table);
+  const tMt = parseFloat(tCs.marginTop) || 0;
+  const tMb = parseFloat(tCs.marginBottom) || 0;
+  const colGapBefore = currentChunks.length > 0 ? Math.max(prevMb, tMt) : 0;
+  const fullH = Math.max(16, tRect.height);
+
+  if (currentChunks.length === 0 && fullH <= bodyMaxH) {
+    currentChunks.push(table.outerHTML);
+    return { currentChunks, usedH: fullH, prevMb: tMb };
+  }
+  if (currentChunks.length > 0 && usedH + colGapBefore + fullH <= bodyMaxH) {
+    currentChunks.push(table.outerHTML);
+    return { currentChunks, usedH: usedH + colGapBefore + fullH, prevMb: tMb };
+  }
+  if (currentChunks.length > 0 && fullH <= bodyMaxH && usedH > bodyMaxH * 0.55) {
+    pages.push(wrapPage(currentChunks));
+    return { currentChunks: [table.outerHTML], usedH: fullH, prevMb: tMb };
+  }
+
+  const colgroups = Array.from(table.children)
+    .filter((c) => c.tagName === "COLGROUP")
+    .map((c) => c.outerHTML)
+    .join("");
+  const theadEl = Array.from(table.children).find((c) => c.tagName === "THEAD") as HTMLElement | undefined;
+  const theadHtml = theadEl ? theadEl.outerHTML : "";
+  const theadH = theadEl ? Math.max(0, theadEl.getBoundingClientRect().height) : 0;
+
+  const bodyRows: HTMLTableRowElement[] = [];
+  for (const child of Array.from(table.children)) {
+    if (child.tagName === "TBODY" || child.tagName === "TFOOT") {
+      for (const tr of Array.from(child.children)) {
+        if (tr.tagName === "TR") bodyRows.push(tr as HTMLTableRowElement);
+      }
+    } else if (child.tagName === "TR") {
+      bodyRows.push(child as HTMLTableRowElement);
+    }
+  }
+
+  if (bodyRows.length <= 1) {
+    if (currentChunks.length > 0 && usedH + colGapBefore + fullH > bodyMaxH) {
+      pages.push(wrapPage(currentChunks));
+      currentChunks = [];
+      usedH = 0;
+      prevMb = 0;
+    }
+    currentChunks.push(table.outerHTML);
+    return { currentChunks, usedH: usedH + fullH, prevMb: tMb };
+  }
+
+  // Group rows spanned by rowSpan so vertical merges are not torn apart unless group > bodyMaxH
+  const rowGroups: { html: string; h: number }[] = [];
+  let gi = 0;
+  while (gi < bodyRows.length) {
+    let spanEnd = gi;
+    let maxSpan = 1;
+    for (let j = gi; j <= spanEnd && j < bodyRows.length; j++) {
+      for (const cell of Array.from(bodyRows[j].cells)) {
+        if (cell.rowSpan > 1) {
+          spanEnd = Math.max(spanEnd, Math.min(bodyRows.length - 1, j + cell.rowSpan - 1));
+          maxSpan = Math.max(maxSpan, cell.rowSpan);
+        }
+      }
+    }
+    let groupH = 0;
+    let groupHtml = "";
+    for (let j = gi; j <= spanEnd; j++) {
+      groupH += Math.max(12, bodyRows[j].getBoundingClientRect().height || 18);
+      groupHtml += bodyRows[j].outerHTML;
+    }
+    if (maxSpan > 1 && groupH > bodyMaxH * 0.9 && spanEnd > gi) {
+      for (let j = gi; j <= spanEnd; j++) {
+        rowGroups.push({
+          html: bodyRows[j].outerHTML,
+          h: Math.max(12, bodyRows[j].getBoundingClientRect().height || 18),
+        });
+      }
+    } else {
+      rowGroups.push({ html: groupHtml, h: groupH });
+    }
+    gi = spanEnd + 1;
+  }
+
+  const tableOpen = formatAttrTag("table", table);
+  const wrapTable = (rowsHtml: string) => `${tableOpen}${colgroups}${theadHtml}<tbody>${rowsHtml}</tbody></table>`;
+
+  let curRows: string[] = [];
+  let tableBaseUsed = currentChunks.length > 0 ? usedH + colGapBefore : 0;
+  let curTableH = theadH;
+
+  for (const grp of rowGroups) {
+    if (
+      curRows.length > 0 &&
+      tableBaseUsed + curTableH + grp.h > bodyMaxH
+    ) {
+      currentChunks.push(wrapTable(curRows.join("")));
+      pages.push(wrapPage(currentChunks));
+      currentChunks = [];
+      curRows = [grp.html];
+      tableBaseUsed = 0;
+      curTableH = theadH + grp.h;
+    } else if (
+      curRows.length === 0 &&
+      currentChunks.length > 0 &&
+      tableBaseUsed + theadH + grp.h > bodyMaxH
+    ) {
+      pages.push(wrapPage(currentChunks));
+      currentChunks = [];
+      curRows = [grp.html];
+      tableBaseUsed = 0;
+      curTableH = theadH + grp.h;
+    } else {
+      curRows.push(grp.html);
+      curTableH += grp.h;
+    }
+  }
+
+  if (curRows.length > 0) {
+    currentChunks.push(wrapTable(curRows.join("")));
+    return {
+      currentChunks,
+      usedH: tableBaseUsed + curTableH,
+      prevMb: tMb,
+    };
+  }
+  return { currentChunks, usedH: tableBaseUsed, prevMb: tMb };
+}
+
+function measureWordDocx(
+  host: HTMLElement,
+  p: WordDocxPrintPreviewPayload,
+  maxH: number
+) {
+  const container = host.querySelector(".measure-word-docx") as HTMLElement | null;
+  if (!container) {
+    wordDocxPages.value = [...p.sectionHtmls];
+    return;
+  }
+  const sections = Array.from(container.querySelectorAll("section.docx")) as HTMLElement[];
+  if (sections.length === 0) {
+    wordDocxPages.value = [...p.sectionHtmls];
+    return;
+  }
+
+  const pages: string[] = [];
+
+  for (let sIdx = 0; sIdx < sections.length; sIdx++) {
+    const sec = sections[sIdx];
+    const secH = sec.getBoundingClientRect().height;
+    if (secH <= maxH + 2) {
+      pages.push(p.sectionHtmls[sIdx] || sec.outerHTML);
+      continue;
+    }
+
+    const headerEl = Array.from(sec.children).find((c) => c.tagName === "HEADER") as HTMLElement | undefined;
+    const footerEl = Array.from(sec.children).find((c) => c.tagName === "FOOTER") as HTMLElement | undefined;
+    const headerHtml = headerEl ? headerEl.outerHTML : "";
+    const footerHtml = footerEl ? footerEl.outerHTML : "";
+    const headerH = headerEl ? Math.max(0, headerEl.getBoundingClientRect().height) : 0;
+    const footerH = footerEl ? Math.max(0, footerEl.getBoundingClientRect().height) : 0;
+    const bodyMaxH = Math.max(120, maxH - headerH - footerH);
+
+    const articleEl = Array.from(sec.children).find((c) => c.tagName === "ARTICLE") as HTMLElement | undefined;
+    const secOpen = formatAttrTag("section", sec);
+    const articleOpen = articleEl ? formatAttrTag("article", articleEl) : "<article>";
+    const wrapPage = (chunks: string[]) =>
+      `${secOpen}${headerHtml}${articleOpen}${chunks.join("")}</article>${footerHtml}</section>`;
+
+    const blocks = articleEl
+      ? (Array.from(articleEl.children) as HTMLElement[])
+      : (Array.from(sec.children).filter(
+          (c) => c.tagName !== "HEADER" && c.tagName !== "FOOTER"
+        ) as HTMLElement[]);
+
+    if (blocks.length === 0) {
+      pages.push(p.sectionHtmls[sIdx] || sec.outerHTML);
+      continue;
+    }
+
+    let currentChunks: string[] = [];
+    let usedH = 0;
+    let prevMb = 0;
+
+    for (let i = 0; i < blocks.length; i++) {
+      const el = blocks[i];
+      const cs = window.getComputedStyle(el);
+      const breakBefore = (cs.breakBefore || cs.pageBreakBefore || "").toLowerCase();
+      if ((breakBefore === "page" || breakBefore === "always") && currentChunks.length > 0) {
+        pages.push(wrapPage(currentChunks));
+        currentChunks = [];
+        usedH = 0;
+        prevMb = 0;
+      }
+
+      if (el.tagName === "TABLE") {
+        const res = splitTableForPrint(
+          el as HTMLTableElement,
+          bodyMaxH,
+          wrapPage,
+          pages,
+          currentChunks,
+          usedH,
+          prevMb
+        );
+        currentChunks = res.currentChunks;
+        usedH = res.usedH;
+        prevMb = res.prevMb;
+        continue;
+      }
+
+      const rect = el.getBoundingClientRect();
+      const mt = parseFloat(cs.marginTop) || 0;
+      const mb = parseFloat(cs.marginBottom) || 0;
+      const gap = currentChunks.length > 0 ? Math.max(prevMb, mt) : 0;
+      const blockH = Math.max(8, rect.height);
+      const isHeadingLike =
+        /^H[1-6]$/.test(el.tagName) ||
+        (cs.breakAfter || cs.pageBreakAfter || "").toLowerCase() === "avoid";
+      const nextKeep =
+        isHeadingLike && i + 1 < blocks.length
+          ? Math.min(blocks[i + 1].getBoundingClientRect().height || 0, 48)
+          : 0;
+
+      if (currentChunks.length > 0 && usedH + gap + blockH + nextKeep > bodyMaxH) {
+        pages.push(wrapPage(currentChunks));
+        currentChunks = [el.outerHTML];
+        usedH = blockH;
+        prevMb = mb;
+      } else {
+        currentChunks.push(el.outerHTML);
+        usedH += gap + blockH;
+        prevMb = mb;
+      }
+    }
+
+    if (currentChunks.length > 0) {
+      pages.push(wrapPage(currentChunks));
+    }
+  }
+
+  wordDocxPages.value = pages.length > 0 ? pages : [...p.sectionHtmls];
+}
+
 watch(
   [
     () => props.payload,
@@ -514,6 +829,9 @@ const visiblePageNumbers = computed(() => {
 
 <template>
   <div class="preview-shell">
+    <component :is="'style'" v-if="payload?.kind === 'word_docx' && scopedWordCss">{{
+      scopedWordCss
+    }}</component>
     <!-- Preview top bar -->
     <div class="preview-toolbar">
       <div class="preview-page-nav">
@@ -749,10 +1067,12 @@ const visiblePageNumbers = computed(() => {
 
             <!-- Word Native DOCX Page -->
             <div v-else-if="payload?.kind === 'word_docx'" class="paper-word-docx docx-preview-scope">
-              <component :is="'style'" v-if="pageNum === 1 && scopedWordCss">{{
-                scopedWordCss
-              }}</component>
-              <div class="docx-section-host" v-html="payload.sectionHtmls[pageNum - 1] || ''" />
+              <div
+                v-if="shouldRenderWordPage(pageNum)"
+                class="docx-section-host"
+                v-html="wordDocxPages[pageNum - 1] ?? payload.sectionHtmls[pageNum - 1] ?? ''"
+              />
+              <div v-else class="word-page-placeholder">第 {{ pageNum }} 页（滚动至此自动渲染）</div>
             </div>
 
             <!-- Word Draft Page -->
@@ -864,6 +1184,13 @@ const visiblePageNumbers = computed(() => {
           <h1 v-if="b.isHeading">{{ b.text }}</h1>
           <p v-else>{{ b.text }}</p>
         </template>
+      </div>
+
+      <div
+        v-else-if="payload?.kind === 'word_docx'"
+        class="measure-word-docx docx-preview-scope"
+      >
+        <div v-for="(secHtml, sIdx) in payload.sectionHtmls" :key="`mw-${sIdx}`" v-html="secHtml" />
       </div>
     </div>
   </div>
@@ -1137,12 +1464,35 @@ const visiblePageNumbers = computed(() => {
   align-items: flex-start;
 }
 
-.paper-word-docx :deep(section.docx) {
+.docx-section-host {
+  width: 100%;
+}
+
+.paper-word-docx :deep(section.docx),
+.measure-word-docx :deep(section.docx) {
+  display: block !important;
+  overflow: visible !important;
   box-shadow: none !important;
   margin: 0 !important;
   padding: 0 !important;
   width: 100% !important;
   min-height: auto !important;
+  height: auto !important;
+}
+
+.paper-word-docx :deep(table),
+.measure-word-docx :deep(table) {
+  max-width: 100%;
+}
+
+.word-page-placeholder {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #94a3b8;
+  font-size: 13px;
 }
 
 /* Word draft preview */

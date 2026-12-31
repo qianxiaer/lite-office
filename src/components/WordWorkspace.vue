@@ -2,22 +2,39 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { renderAsync } from "docx-preview";
 import {
+  AlignCenter,
+  AlignJustify,
+  AlignLeft,
+  AlignRight,
+  Bold,
+  BookOpen,
   Check,
+  ChevronDown,
+  ChevronRight,
   Edit3,
-  Eye,
   FileText,
   Info,
+  Italic,
   ListTree,
+  Maximize2,
+  Minus,
+  Palette,
   PanelLeft,
   Plus,
+  Redo2,
+  Replace,
   RotateCcw,
   Search,
-  Trash2,
+  Underline,
+  Undo2,
   X,
-  ZoomIn,
-  ZoomOut,
 } from "lucide-vue-next";
-import type { DocxBlock, PatchBlockUpdate, WordDocumentData } from "../api/office";
+import type {
+  CreateDocxBlock,
+  DocxBlock,
+  PatchBlockUpdate,
+  WordDocumentData,
+} from "../api/office";
 import type { PrintPreviewPayload } from "../utils/printLayout";
 import { WORD_FONT_SIZES, fontFamilyToCss, useSystemFonts } from "../utils/fonts";
 import ContextMenu, { type ContextMenuItem } from "./ContextMenu.vue";
@@ -34,31 +51,88 @@ const emit = defineEmits<{
   (e: "request-print"): void;
 }>();
 
+type WordAlign = "left" | "center" | "right" | "justify";
+type WordViewMode = "page" | "reading" | "list";
+type ReadingTheme = "white" | "warm" | "green" | "dark";
+
+interface WordBlockStyleOverride {
+  font_family?: string;
+  font_size?: number;
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  color?: string;
+  align?: WordAlign;
+}
+
+interface WordHistoryEntry {
+  blocks: DocxBlock[];
+  overrides: Record<number, WordBlockStyleOverride>;
+  activeBlockId: number | null;
+}
+
+interface DetectedBlockComputed {
+  fontFamily: string;
+  fontSizePt: number | null;
+  bold: boolean;
+  italic: boolean;
+  underline: boolean;
+  color: string;
+  align: WordAlign;
+}
+
+const WORD_PALETTE = [
+  "#0F172A",
+  "#DC2626",
+  "#EA580C",
+  "#CA8A04",
+  "#16A34A",
+  "#0D9488",
+  "#2563EB",
+  "#7C3AED",
+  "#475569",
+  "#64748B",
+];
+
+const READING_THEMES: Array<{ id: ReadingTheme; label: string; dot: string }> = [
+  { id: "white", label: "标准白纸", dot: "#ffffff" },
+  { id: "warm", label: "羊皮暖黄", dot: "#f7f0df" },
+  { id: "green", label: "护眼豆沙绿", dot: "#e3efe3" },
+  { id: "dark", label: "深邃夜间", dot: "#1e293b" },
+];
+
 const { pinnedFonts, installedFonts } = useSystemFonts();
-const blockStyleOverrides = ref<Record<number, { font_family?: string; font_size?: number }>>({});
+const blockStyleOverrides = ref<Record<number, WordBlockStyleOverride>>({});
 
 const hasPreview = computed(() => Boolean(props.data.docx_base64));
-/** Existing docx / converted doc: safe in-place edit, with or without a
- *  preview payload (large files skip the preview to save memory). */
+/** Existing docx / converted doc: safe in-place XML patch mode. */
 const isSafeEdit = computed(
   () =>
     Boolean(props.data.working_docx_path) &&
     (props.data.mode === "docx_native" || props.data.mode === "doc_converted")
 );
-/** "integrated": reading + click-to-edit inline; "list": fallback block list */
-const viewMode = ref<"integrated" | "list">(hasPreview.value ? "integrated" : "list");
+
+const viewMode = ref<WordViewMode>("page");
+const readingTheme = ref<ReadingTheme>("white");
+const readingWide = ref(false);
 const zoom = ref(100);
+const colorMenuOpen = ref(false);
+
 const previewHost = ref<HTMLElement | null>(null);
 const previewScrollEl = ref<HTMLElement | null>(null);
 const blocksScrollEl = ref<HTMLElement | null>(null);
 const freeScrollEl = ref<HTMLElement | null>(null);
 const navSearchInputEl = ref<HTMLInputElement | null>(null);
+const replaceInputEl = ref<HTMLInputElement | null>(null);
 
 const filterText = ref("");
 const navSearchQuery = ref("");
+const replaceQuery = ref("");
+const showReplaceRow = ref(false);
+const activeSearchIdx = ref(0);
 const renderError = ref<string | null>(null);
 
-// Editable copy of blocks
+// Editable copy of blocks & baseline snapshots
 const draftBlocks = ref<DocxBlock[]>([]);
 const originalMap = ref<Map<number, string>>(new Map());
 const originalStyleMap = ref<Map<number, string>>(new Map());
@@ -67,15 +141,32 @@ const originalStyleMap = ref<Map<number, string>>(new Map());
 const navOpen = ref(false);
 const navTab = ref<"outline" | "search" | "modified">("outline");
 const activeOutlineId = ref<number | null>(null);
+const collapsedOutlineIds = ref<Set<number>>(new Set());
 const flashedBlockId = ref<number | null>(null);
 let flashTimer: number | null = null;
 const searchRenderLimit = ref(300);
 
-// DOM mapping between rendered docx-preview paragraphs and DocxBlock ids
+// Active paragraph selection & direct DOM editing (no blocking overlay)
+const activeBlockId = ref<number | null>(null);
 const mappedBlockIds = ref<Set<number>>(new Set());
 const blockDomMap = new Map<number, HTMLElement>();
 const listCardRefs = new Map<number, HTMLElement>();
 const freeRowRefs = new Map<number, HTMLElement>();
+
+// Active live contenteditable node inside docx-preview
+let activeEditableEl: HTMLElement | null = null;
+let activeEditableBlockEl: HTMLElement | null = null;
+let activeEditableBlockId: number | null = null;
+
+// 50-step Undo/Redo stack
+const undoStack = ref<WordHistoryEntry[]>([]);
+const redoStack = ref<WordHistoryEntry[]>([]);
+const pendingTextUndoBase = ref<WordHistoryEntry | null>(null);
+let textUndoCommitTimer: number | null = null;
+let textUndoBlockId: number | null = null;
+
+// Snapshot of base computed styles from rendered DOM per block
+const domComputedCache = ref<Record<number, DetectedBlockComputed>>({});
 
 function setListCardRef(id: number, el: unknown) {
   if (el instanceof HTMLElement) listCardRefs.set(id, el);
@@ -85,32 +176,116 @@ function setListCardRef(id: number, el: unknown) {
 function setFreeRowRef(id: number, el: unknown) {
   if (el instanceof HTMLElement) freeRowRefs.set(id, el);
   else freeRowRefs.delete(id);
+  if (el instanceof HTMLElement) {
+    const ta = el.querySelector("textarea");
+    if (ta) autoResizeFreeTextarea(ta);
+  }
 }
 
-// Inline editing overlay state (when clicking a paragraph directly in integrated reading view)
-interface InlineEditState {
-  blockId: number;
-  beforeText: string;
-  top: number;
-  left: number;
-  width: number;
-  minHeight: number;
-  fontSize: string;
-  fontWeight: string;
-  fontStyle: string;
-  fontFamily: string;
-  lineHeight: string;
-  color: string;
-  textAlign: string;
+function cloneOverrides(
+  src: Record<number, WordBlockStyleOverride>
+): Record<number, WordBlockStyleOverride> {
+  const out: Record<number, WordBlockStyleOverride> = {};
+  for (const [k, v] of Object.entries(src)) {
+    out[Number(k)] = { ...v };
+  }
+  return out;
 }
 
-const inlineEdit = ref<InlineEditState | null>(null);
-const inlineTextareaEl = ref<HTMLTextAreaElement | null>(null);
+function hasAnyStyleOverride(ov: WordBlockStyleOverride | undefined): boolean {
+  if (!ov) return false;
+  return Boolean(
+    ov.font_family ||
+      ov.font_size !== undefined ||
+      ov.bold !== undefined ||
+      ov.italic !== undefined ||
+      ov.underline !== undefined ||
+      ov.color ||
+      ov.align
+  );
+}
 
-const activeInlineBlock = computed<DocxBlock | null>(() => {
-  if (!inlineEdit.value) return null;
-  return draftBlocks.value.find((b) => b.id === inlineEdit.value!.blockId) || null;
-});
+function captureHistorySnapshot(): WordHistoryEntry {
+  return {
+    blocks: draftBlocks.value.map((b) => ({ ...b })),
+    overrides: cloneOverrides(blockStyleOverrides.value),
+    activeBlockId: activeBlockId.value,
+  };
+}
+
+function flushPendingTextUndo() {
+  if (textUndoCommitTimer !== null) {
+    window.clearTimeout(textUndoCommitTimer);
+    textUndoCommitTimer = null;
+  }
+  if (pendingTextUndoBase.value) {
+    pushUndoSnapshot(pendingTextUndoBase.value);
+    pendingTextUndoBase.value = null;
+    textUndoBlockId = null;
+  }
+}
+
+function pushUndoSnapshot(snapshot?: WordHistoryEntry) {
+  const entry = snapshot ?? captureHistorySnapshot();
+  undoStack.value.push(entry);
+  if (undoStack.value.length > 50) {
+    undoStack.value.shift();
+  }
+  redoStack.value = [];
+}
+
+function scheduleCoalescedTextUndo(blockId: number) {
+  if (textUndoBlockId !== blockId && pendingTextUndoBase.value) {
+    flushPendingTextUndo();
+  }
+  if (!pendingTextUndoBase.value) {
+    pendingTextUndoBase.value = captureHistorySnapshot();
+    textUndoBlockId = blockId;
+  }
+  if (textUndoCommitTimer !== null) {
+    window.clearTimeout(textUndoCommitTimer);
+  }
+  textUndoCommitTimer = window.setTimeout(() => {
+    flushPendingTextUndo();
+  }, 750);
+}
+
+function applyHistoryEntry(entry: WordHistoryEntry) {
+  deactivateDomEditing(false);
+  draftBlocks.value = entry.blocks.map((b) => ({ ...b }));
+  blockStyleOverrides.value = cloneOverrides(entry.overrides);
+  activeBlockId.value = entry.activeBlockId;
+  if (isSafeEdit.value) {
+    for (const b of draftBlocks.value) {
+      const domEl = blockDomMap.get(b.id);
+      if (domEl) {
+        applyTextToDomParagraph(domEl, b.text);
+        applyDomParagraphStyles(domEl, b.id);
+      }
+    }
+  } else {
+    void nextTick(() => resizeAllFreeTextareas());
+  }
+  emit("dirty", currentDirty());
+}
+
+function undoWord() {
+  flushPendingTextUndo();
+  if (undoStack.value.length === 0) return;
+  const current = captureHistorySnapshot();
+  const prev = undoStack.value.pop()!;
+  redoStack.value.push(current);
+  applyHistoryEntry(prev);
+}
+
+function redoWord() {
+  flushPendingTextUndo();
+  if (redoStack.value.length === 0) return;
+  const current = captureHistorySnapshot();
+  const next = redoStack.value.pop()!;
+  undoStack.value.push(current);
+  applyHistoryEntry(next);
+}
 
 const stateError = computed<string | null>(() => {
   const d = props.data;
@@ -135,13 +310,18 @@ const changedUpdates = computed(() => {
   for (const b of draftBlocks.value) {
     const orig = originalMap.value.get(b.id);
     const ov = blockStyleOverrides.value[b.id];
-    const hasFontChange = Boolean(ov?.font_family || ov?.font_size);
-    if (orig !== undefined && (orig !== b.text || hasFontChange)) {
+    const hasStyleChange = hasAnyStyleOverride(ov);
+    if (orig !== undefined && (orig !== b.text || hasStyleChange)) {
       list.push({
         id: b.id,
         text: b.text,
         font_family: ov?.font_family || null,
         font_size: ov?.font_size ?? null,
+        bold: ov?.bold ?? null,
+        italic: ov?.italic ?? null,
+        underline: ov?.underline ?? null,
+        color: ov?.color || null,
+        align: ov?.align || null,
       });
     }
   }
@@ -151,7 +331,7 @@ const changedUpdates = computed(() => {
 function currentDirty(): boolean {
   if (isSafeEdit.value) return changedUpdates.value.length > 0;
   if (draftBlocks.value.length !== originalMap.value.size) return true;
-  if (Object.values(blockStyleOverrides.value).some((ov) => Boolean(ov.font_family || ov.font_size))) {
+  if (Object.values(blockStyleOverrides.value).some((ov) => hasAnyStyleOverride(ov))) {
     return true;
   }
   return draftBlocks.value.some(
@@ -182,10 +362,13 @@ interface OutlineItem {
   id: number;
   level: number;
   text: string;
+  hasChildren: boolean;
+  visible: boolean;
+  collapsed: boolean;
 }
 
-const outlineItems = computed<OutlineItem[]>(() => {
-  const items: OutlineItem[] = [];
+const rawOutlineItems = computed(() => {
+  const items: Array<{ id: number; level: number; text: string }> = [];
   for (const b of draftBlocks.value) {
     const lvl = getHeadingLevel(b);
     const txt = b.text.replace(/\s+/g, " ").trim();
@@ -195,6 +378,54 @@ const outlineItems = computed<OutlineItem[]>(() => {
   }
   return items;
 });
+
+const outlineItems = computed<OutlineItem[]>(() => {
+  const src = rawOutlineItems.value;
+  const collapsed = collapsedOutlineIds.value;
+  const out: OutlineItem[] = [];
+  const stack: Array<{ level: number; collapsed: boolean }> = [];
+
+  for (let i = 0; i < src.length; i++) {
+    const cur = src[i];
+    while (stack.length > 0 && stack[stack.length - 1].level >= cur.level) {
+      stack.pop();
+    }
+    const visible = stack.every((a) => !a.collapsed);
+    const hasChildren = i + 1 < src.length && src[i + 1].level > cur.level;
+    const isCol = collapsed.has(cur.id);
+    out.push({
+      id: cur.id,
+      level: cur.level,
+      text: cur.text,
+      hasChildren,
+      visible,
+      collapsed: isCol,
+    });
+    stack.push({ level: cur.level, collapsed: isCol });
+  }
+  return out;
+});
+
+const visibleOutlineItems = computed(() => outlineItems.value.filter((x) => x.visible));
+
+function toggleOutlineCollapse(id: number) {
+  const next = new Set(collapsedOutlineIds.value);
+  if (next.has(id)) next.delete(id);
+  else next.add(id);
+  collapsedOutlineIds.value = next;
+}
+
+function setAllOutlinesCollapsed(collapse: boolean) {
+  if (!collapse) {
+    collapsedOutlineIds.value = new Set();
+    return;
+  }
+  const next = new Set<number>();
+  for (const it of outlineItems.value) {
+    if (it.hasChildren) next.add(it.id);
+  }
+  collapsedOutlineIds.value = next;
+}
 
 function syncDraftFromProps() {
   const oldOriginal = originalMap.value;
@@ -231,8 +462,15 @@ function syncDraftFromProps() {
     styleMap.set(b.id, b.style_hint || "");
   }
   blockStyleOverrides.value = {};
+  domComputedCache.value = {};
+  undoStack.value = [];
+  redoStack.value = [];
+  pendingTextUndoBase.value = null;
   originalMap.value = map;
   originalStyleMap.value = styleMap;
+  if (!isSafeEdit.value && merged.length > 0 && activeBlockId.value === null) {
+    activeBlockId.value = merged[0].id;
+  }
   emit("dirty", currentDirty());
 }
 
@@ -252,16 +490,22 @@ watch(
   async (newVal, oldVal) => {
     if (newVal?.path !== oldVal?.path) {
       initialNavSet = false;
+      activeBlockId.value = null;
+      collapsedOutlineIds.value = new Set();
     }
-    inlineEdit.value = null;
+    deactivateDomEditing(false);
     syncDraftFromProps();
-    if (!hasPreview.value) {
+    if (isSafeEdit.value && !hasPreview.value && viewMode.value === "page") {
       viewMode.value = "list";
+    } else if (!isSafeEdit.value && viewMode.value === "list") {
+      viewMode.value = "page";
     }
     maybeAutoOpenNav();
     await nextTick();
     if (hasPreview.value) {
       await renderDocxPreview();
+    } else {
+      resizeAllFreeTextareas();
     }
   },
   { deep: false }
@@ -335,7 +579,6 @@ function applyTextToDomParagraph(p: HTMLElement, newText: string) {
       spans[i].textContent = "";
     }
   } else {
-    // Remove direct loose text nodes without touching media containers
     for (const node of Array.from(p.childNodes)) {
       if (node.nodeType === Node.TEXT_NODE || node.nodeName === "BR") {
         p.removeChild(node);
@@ -345,6 +588,53 @@ function applyTextToDomParagraph(p: HTMLElement, newText: string) {
     writeLinesInto(span, newText);
     p.insertBefore(span, p.firstChild);
   }
+}
+
+function applyDomParagraphStyles(domEl: HTMLElement, blockId: number) {
+  const ov = blockStyleOverrides.value[blockId];
+  const b = draftBlocks.value.find((x) => x.id === blockId);
+  const orig = originalMap.value.get(blockId);
+
+  const cssFont = (ov?.font_family && fontFamilyToCss(ov.font_family)) || "";
+  const cssSize = ov?.font_size ? `${ov.font_size}pt` : "";
+  const cssWeight =
+    ov?.bold === true ? "700" : ov?.bold === false ? "400" : "";
+  const cssStyle =
+    ov?.italic === true ? "italic" : ov?.italic === false ? "normal" : "";
+  const cssDeco =
+    ov?.underline === true ? "underline" : ov?.underline === false ? "none" : "";
+  const cssColor = ov?.color || "";
+  const cssAlign = ov?.align || "";
+
+  domEl.style.fontFamily = cssFont;
+  domEl.style.fontSize = cssSize;
+  domEl.style.fontWeight = cssWeight;
+  domEl.style.fontStyle = cssStyle;
+  domEl.style.textDecoration = cssDeco;
+  domEl.style.color = cssColor;
+  domEl.style.textAlign = cssAlign;
+
+  // Inherited run spans inside docx-preview may carry inline styles that mask parent rules
+  for (const child of Array.from(domEl.children) as HTMLElement[]) {
+    if (child.tagName === "SPAN" && !hasEmbeddedMedia(child)) {
+      if (cssFont) child.style.fontFamily = cssFont;
+      else child.style.removeProperty("font-family");
+      if (cssSize) child.style.fontSize = cssSize;
+      else child.style.removeProperty("font-size");
+      if (cssWeight) child.style.fontWeight = cssWeight;
+      else child.style.removeProperty("font-weight");
+      if (cssStyle) child.style.fontStyle = cssStyle;
+      else child.style.removeProperty("font-style");
+      if (cssDeco) child.style.textDecoration = cssDeco;
+      else child.style.removeProperty("text-decoration");
+      if (cssColor) child.style.color = cssColor;
+      else child.style.removeProperty("color");
+    }
+  }
+
+  const modified =
+    hasAnyStyleOverride(ov) || (b !== undefined && orig !== undefined && b.text !== orig);
+  domEl.classList.toggle("docx-para-modified", modified);
 }
 
 /**
@@ -370,7 +660,6 @@ function bindEditableParagraphs() {
     if (bIdx >= blocks.length) break;
     const domNorm = normalizeCmp(p.textContent || "");
 
-    // Look ahead within a small window to skip any unrendered nested/empty blocks
     let matchedIdx = -1;
     const limit = Math.min(blocks.length, bIdx + 12);
     for (let j = bIdx; j < limit; j++) {
@@ -395,28 +684,24 @@ function bindEditableParagraphs() {
       const block = blocks[matchedIdx];
       p.dataset.blockId = String(block.id);
       p.classList.add("docx-editable-para");
-      p.title = stateError.value ? "" : "单击就地改字（划选可复制）";
+      p.title = `${blockLabel(block)} · 点击纸面原位编辑`;
       blockDomMap.set(block.id, p);
       mapped.add(block.id);
-
-      const origText = originalMap.value.get(block.id);
-      if (origText !== undefined && block.text !== origText) {
+      const orig = originalMap.value.get(block.id);
+      if (orig !== undefined && block.text !== orig) {
         applyTextToDomParagraph(p, block.text);
-        p.classList.add("docx-para-modified");
-      } else {
-        p.classList.remove("docx-para-modified");
       }
+      applyDomParagraphStyles(p, block.id);
       bIdx = matchedIdx + 1;
     }
   }
-
   mappedBlockIds.value = mapped;
 }
 
 async function renderDocxPreview(force = false) {
-  if (!props.data.docx_base64 || !previewHost.value) return;
   const b64 = props.data.docx_base64;
-  if (!force && renderedForB64 === b64 && previewHost.value.childElementCount > 0) {
+  if (!b64 || !previewHost.value) return;
+  if (!force && b64 === renderedForB64 && previewHost.value.childElementCount > 0) {
     return;
   }
   if (renderInFlight) {
@@ -429,6 +714,7 @@ async function renderDocxPreview(force = false) {
 
   const run = (async () => {
     if (!previewHost.value) return;
+    deactivateDomEditing(false);
     previewHost.value.innerHTML = "";
     try {
       const buf = base64ToArrayBuffer(b64);
@@ -469,120 +755,300 @@ async function renderDocxPreview(force = false) {
   }
 }
 
-// --- Inline click-to-edit in integrated reading view ---
-function openInlineEdit(blockId: number, el: HTMLElement) {
-  if (stateError.value) return;
-  const block = draftBlocks.value.find((b) => b.id === blockId);
-  const scroller = previewScrollEl.value;
-  if (!block || !scroller) return;
+// --- Zero-overlay in-place paper editing for docx-preview ---
+function cssRgbToHex(rgb: string): string {
+  const m = rgb.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/i);
+  if (!m) return "#0F172A";
+  const toHex = (n: string) => Number(n).toString(16).padStart(2, "0").toUpperCase();
+  return `#${toHex(m[1])}${toHex(m[2])}${toHex(m[3])}`;
+}
 
-  if (inlineEdit.value?.blockId === blockId) return;
-  commitInlineEdit();
-
-  const elRect = el.getBoundingClientRect();
-  const scRect = scroller.getBoundingClientRect();
-  const cs = window.getComputedStyle(el);
-
-  const top = elRect.top - scRect.top + scroller.scrollTop;
-  const left = elRect.left - scRect.left + scroller.scrollLeft;
-  const width = Math.max(140, elRect.width);
-  const minHeight = Math.max(28, elRect.height + 6);
-
-  el.classList.add("docx-para-editing");
-  inlineEdit.value = {
-    blockId,
-    beforeText: block.text,
-    top,
-    left,
-    width,
-    minHeight,
-    fontSize: cs.fontSize || "14px",
-    fontWeight: cs.fontWeight || "400",
-    fontStyle: cs.fontStyle || "normal",
-    fontFamily: cs.fontFamily || "inherit",
-    lineHeight: cs.lineHeight || "1.5",
-    color: cs.color || "#0f172a",
-    textAlign: cs.textAlign || "left",
+function captureDomComputedStyle(blockId: number, el: HTMLElement) {
+  const sample =
+    (Array.from(el.children).find(
+      (c) => c.tagName === "SPAN" && !hasEmbeddedMedia(c)
+    ) as HTMLElement | undefined) || el;
+  const cs = window.getComputedStyle(sample);
+  const pcs = window.getComputedStyle(el);
+  const px = parseFloat(cs.fontSize);
+  const pt = Number.isFinite(px) && px > 0 ? Math.round((px * 72) / 96 * 2) / 2 : null;
+  const weightNum = Number.parseInt(cs.fontWeight || "400", 10);
+  const bold = cs.fontWeight === "bold" || (Number.isFinite(weightNum) && weightNum >= 600);
+  const alignRaw = (pcs.textAlign || "left").toLowerCase();
+  const align: WordAlign =
+    alignRaw === "center" || alignRaw === "right" || alignRaw === "justify"
+      ? alignRaw
+      : "left";
+  domComputedCache.value = {
+    ...domComputedCache.value,
+    [blockId]: {
+      fontFamily: (cs.fontFamily || "").split(",")[0].replace(/['"]/g, "").trim(),
+      fontSizePt: pt,
+      bold,
+      italic: cs.fontStyle === "italic" || cs.fontStyle === "oblique",
+      underline: (cs.textDecorationLine || cs.textDecoration || "").includes("underline"),
+      color: cssRgbToHex(cs.color || ""),
+      align,
+    },
   };
-
-  void nextTick(() => {
-    const ta = inlineTextareaEl.value;
-    if (ta) {
-      ta.style.height = "auto";
-      ta.style.height = `${Math.max(minHeight, ta.scrollHeight + 4)}px`;
-      ta.focus();
-      const len = ta.value.length;
-      ta.setSelectionRange(len, len);
-    }
-  });
 }
 
-function onInlineInput(e: Event) {
-  const ta = e.target as HTMLTextAreaElement;
-  const block = activeInlineBlock.value;
-  if (!block) return;
-  block.text = ta.value;
-  ta.style.height = "auto";
-  ta.style.height = `${Math.max(inlineEdit.value?.minHeight ?? 28, ta.scrollHeight + 4)}px`;
-
-  const domEl = blockDomMap.get(block.id);
-  if (domEl) {
-    applyTextToDomParagraph(domEl, block.text);
-    const orig = originalMap.value.get(block.id);
-    if (orig !== undefined && block.text !== orig) {
-      domEl.classList.add("docx-para-modified");
-    } else {
-      domEl.classList.remove("docx-para-modified");
+function readEditableParagraphText(paraEl: HTMLElement, fallbackHadTrailingNl: boolean): string {
+  // Collect text from non-media child nodes / <br> cleanly
+  let out = "";
+  const walk = (node: Node) => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      out += node.textContent || "";
+      return;
     }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    const el = node as HTMLElement;
+    if (el.tagName === "IMG" || el.tagName === "SVG" || el.tagName === "CANVAS") return;
+    if (el.tagName === "BR") {
+      out += "\n";
+      return;
+    }
+    const isBlockDiv = el !== paraEl && (el.tagName === "DIV" || el.tagName === "P");
+    if (isBlockDiv && out.length > 0 && !out.endsWith("\n")) {
+      out += "\n";
+    }
+    for (const child of Array.from(el.childNodes)) {
+      walk(child);
+    }
+  };
+  walk(paraEl);
+  if (!fallbackHadTrailingNl && out.endsWith("\n")) {
+    out = out.slice(0, -1);
   }
-  emit("dirty", currentDirty());
+  return out;
 }
 
-function commitInlineEdit() {
-  if (!inlineEdit.value) return;
-  const domEl = blockDomMap.get(inlineEdit.value.blockId);
-  domEl?.classList.remove("docx-para-editing");
-  inlineEdit.value = null;
-}
-
-function cancelInlineEdit() {
-  if (!inlineEdit.value) return;
-  const { blockId, beforeText } = inlineEdit.value;
-  const block = draftBlocks.value.find((b) => b.id === blockId);
-  if (block) {
-    block.text = beforeText;
-    const domEl = blockDomMap.get(blockId);
-    if (domEl) {
-      applyTextToDomParagraph(domEl, beforeText);
-      const orig = originalMap.value.get(blockId);
-      if (orig !== undefined && beforeText !== orig) {
-        domEl.classList.add("docx-para-modified");
-      } else {
-        domEl.classList.remove("docx-para-modified");
+function placeCaretAtPointOrEnd(target: HTMLElement, clientX?: number, clientY?: number) {
+  const sel = window.getSelection();
+  if (!sel) return;
+  if (clientX !== undefined && clientY !== undefined) {
+    const docAny = document as Document & {
+      caretRangeFromPoint?: (x: number, y: number) => Range | null;
+      caretPositionFromPoint?: (
+        x: number,
+        y: number
+      ) => { offsetNode: Node; offset: number } | null;
+    };
+    if (typeof docAny.caretRangeFromPoint === "function") {
+      const range = docAny.caretRangeFromPoint(clientX, clientY);
+      if (range && target.contains(range.startContainer)) {
+        sel.removeAllRanges();
+        sel.addRange(range);
+        return;
+      }
+    } else if (typeof docAny.caretPositionFromPoint === "function") {
+      const pos = docAny.caretPositionFromPoint(clientX, clientY);
+      if (pos && target.contains(pos.offsetNode)) {
+        const range = document.createRange();
+        range.setStart(pos.offsetNode, pos.offset);
+        range.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(range);
+        return;
       }
     }
-    emit("dirty", currentDirty());
   }
-  commitInlineEdit();
+  const range = document.createRange();
+  range.selectNodeContents(target);
+  range.collapse(false);
+  sel.removeAllRanges();
+  sel.addRange(range);
 }
 
-function onInlineKeydown(e: KeyboardEvent) {
+function getCaretEdgesInTarget(target: HTMLElement): { atStart: boolean; atEnd: boolean } {
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0 || !sel.isCollapsed) {
+    return { atStart: false, atEnd: false };
+  }
+  const range = sel.getRangeAt(0);
+  if (!target.contains(range.startContainer)) {
+    return { atStart: false, atEnd: false };
+  }
+  const before = document.createRange();
+  before.selectNodeContents(target);
+  before.setEnd(range.startContainer, range.startOffset);
+  const atStart = before.toString().length === 0;
+
+  const after = document.createRange();
+  after.selectNodeContents(target);
+  after.setStart(range.startContainer, range.startOffset);
+  const atEnd = after.toString().length === 0;
+
+  return { atStart, atEnd };
+}
+
+function resolveEditableTargetForPara(paraEl: HTMLElement): HTMLElement {
+  if (!hasEmbeddedMedia(paraEl)) {
+    return paraEl;
+  }
+  const span = Array.from(paraEl.children).find(
+    (c): c is HTMLElement => c.tagName === "SPAN" && !hasEmbeddedMedia(c)
+  );
+  if (span) return span;
+  const fresh = document.createElement("span");
+  paraEl.insertBefore(fresh, paraEl.firstChild);
+  return fresh;
+}
+
+function onDomEditableInput() {
+  if (activeEditableBlockId === null || !activeEditableBlockEl) return;
+  const block = draftBlocks.value.find((b) => b.id === activeEditableBlockId);
+  if (!block) return;
+  scheduleCoalescedTextUndo(block.id);
+  const nextText = readEditableParagraphText(
+    activeEditableBlockEl,
+    block.text.endsWith("\n")
+  );
+  if (nextText !== block.text) {
+    block.text = nextText;
+    const orig = originalMap.value.get(block.id);
+    const hasOv = hasAnyStyleOverride(blockStyleOverrides.value[block.id]);
+    activeEditableBlockEl.classList.toggle(
+      "docx-para-modified",
+      hasOv || (orig !== undefined && block.text !== orig)
+    );
+    emit("dirty", currentDirty());
+  }
+}
+
+function onDomEditablePaste(e: ClipboardEvent) {
+  e.preventDefault();
+  const plain = (e.clipboardData?.getData("text/plain") || "").replace(/\r\n/g, "\n");
+  if (!plain) return;
+  document.execCommand("insertText", false, plain);
+}
+
+function onDomEditableKeydown(e: KeyboardEvent) {
+  if (activeEditableBlockId === null || !activeEditableEl) return;
+  const mod = e.ctrlKey || e.metaKey;
+  if (mod && e.key.toLowerCase() === "b") {
+    e.preventDefault();
+    toggleActiveStyle("bold");
+    return;
+  }
+  if (mod && e.key.toLowerCase() === "i") {
+    e.preventDefault();
+    toggleActiveStyle("italic");
+    return;
+  }
+  if (mod && e.key.toLowerCase() === "u") {
+    e.preventDefault();
+    toggleActiveStyle("underline");
+    return;
+  }
+  if (mod && e.key.toLowerCase() === "z" && !e.shiftKey) {
+    e.preventDefault();
+    undoWord();
+    return;
+  }
+  if (mod && (e.key.toLowerCase() === "y" || (e.shiftKey && e.key.toLowerCase() === "z"))) {
+    e.preventDefault();
+    redoWord();
+    return;
+  }
   if (e.key === "Escape") {
     e.preventDefault();
     e.stopPropagation();
-    cancelInlineEdit();
+    flushPendingTextUndo();
+    deactivateDomEditing(true);
     return;
   }
-  if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
-    e.preventDefault();
-    e.stopPropagation();
-    commitInlineEdit();
-    return;
+  if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+    const edges = getCaretEdgesInTarget(activeEditableEl);
+    if ((e.key === "ArrowUp" && edges.atStart) || (e.key === "ArrowDown" && edges.atEnd)) {
+      const ids = Array.from(blockDomMap.keys());
+      const curPos = ids.indexOf(activeEditableBlockId);
+      const nextPos = e.key === "ArrowUp" ? curPos - 1 : curPos + 1;
+      if (nextPos >= 0 && nextPos < ids.length) {
+        e.preventDefault();
+        const nextId = ids[nextPos];
+        const nextEl = blockDomMap.get(nextId);
+        if (nextEl) {
+          startDomEditing(nextId, nextEl);
+          nextEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
+      }
+      return;
+    }
   }
   e.stopPropagation();
 }
 
+function onDomEditableBlur(e: FocusEvent) {
+  const next = e.relatedTarget as HTMLElement | null;
+  if (next && next.closest(".word-home-bar, .word-color-pop, .word-nav-pane")) {
+    // Keep activeBlockId selected so toolbar formatting continues targeting this block
+    deactivateDomEditing(false);
+    return;
+  }
+  deactivateDomEditing(false);
+}
+
+function deactivateDomEditing(clearSelection = false) {
+  flushPendingTextUndo();
+  if (activeEditableEl) {
+    activeEditableEl.removeEventListener("input", onDomEditableInput);
+    activeEditableEl.removeEventListener("paste", onDomEditablePaste);
+    activeEditableEl.removeEventListener("keydown", onDomEditableKeydown);
+    activeEditableEl.removeEventListener("blur", onDomEditableBlur);
+    activeEditableEl.removeAttribute("contenteditable");
+    activeEditableEl.removeAttribute("spellcheck");
+  }
+  if (activeEditableBlockEl) {
+    activeEditableBlockEl.classList.remove("docx-para-editing");
+  }
+  activeEditableEl = null;
+  activeEditableBlockEl = null;
+  activeEditableBlockId = null;
+  if (clearSelection) {
+    activeBlockId.value = null;
+  }
+}
+
+function startDomEditing(
+  blockId: number,
+  paraEl: HTMLElement,
+  clientX?: number,
+  clientY?: number
+) {
+  if (stateError.value || viewMode.value !== "page") return;
+  const block = draftBlocks.value.find((b) => b.id === blockId);
+  if (!block) return;
+
+  activeBlockId.value = blockId;
+  captureDomComputedStyle(blockId, paraEl);
+
+  if (activeEditableBlockId === blockId && activeEditableEl) {
+    return;
+  }
+
+  deactivateDomEditing(false);
+
+  const editTarget = resolveEditableTargetForPara(paraEl);
+  paraEl.classList.add("docx-para-editing");
+  // "plaintext-only" prevents rich HTML pastes in Chromium/WebView2
+  editTarget.setAttribute("contenteditable", "plaintext-only");
+  editTarget.setAttribute("spellcheck", "false");
+  editTarget.addEventListener("input", onDomEditableInput);
+  editTarget.addEventListener("paste", onDomEditablePaste);
+  editTarget.addEventListener("keydown", onDomEditableKeydown);
+  editTarget.addEventListener("blur", onDomEditableBlur);
+
+  activeEditableEl = editTarget;
+  activeEditableBlockEl = paraEl;
+  activeEditableBlockId = blockId;
+
+  editTarget.focus({ preventScroll: true });
+  placeCaretAtPointOrEnd(editTarget, clientX, clientY);
+}
+
 function onPreviewClick(e: MouseEvent) {
+  colorMenuOpen.value = false;
   const target = e.target as HTMLElement;
   const anchor = target.closest("a");
   if (anchor) {
@@ -596,45 +1062,134 @@ function onPreviewClick(e: MouseEvent) {
     return;
   }
 
-  if (target.closest(".inline-edit-overlay")) return;
+  if (viewMode.value === "reading") return;
 
-  // Respect text selection for copying without triggering inline edit
   const sel = window.getSelection()?.toString() || "";
   if (sel.trim().length > 0) return;
 
-  if (!isSafeEdit.value || viewMode.value !== "integrated") return;
+  if (!isSafeEdit.value || viewMode.value !== "page") return;
 
   const paraEl = target.closest("[data-block-id]") as HTMLElement | null;
   if (paraEl) {
     const id = Number(paraEl.dataset.blockId);
     if (Number.isFinite(id)) {
-      openInlineEdit(id, paraEl);
+      startDomEditing(id, paraEl, e.clientX, e.clientY);
       return;
     }
   }
-  commitInlineEdit();
+  deactivateDomEditing(true);
 }
 
-watch(zoom, () => {
-  commitInlineEdit();
+// --- Active Paragraph & Format Bar State ---
+const activeBlock = computed<DocxBlock | null>(() => {
+  if (activeBlockId.value === null) return null;
+  return draftBlocks.value.find((b) => b.id === activeBlockId.value) || null;
 });
 
-onMounted(async () => {
-  syncDraftFromProps();
-  maybeAutoOpenNav();
-  await nextTick();
-  if (hasPreview.value) {
-    await renderDocxPreview();
+const activeHeadingValue = computed<string>(() => {
+  const b = activeBlock.value;
+  if (!b) return "0";
+  const lvl = getHeadingLevel(b);
+  if (lvl && lvl >= 1 && lvl <= 3) return String(lvl);
+  return "0";
+});
+
+const activeFormatState = computed(() => {
+  const id = activeBlockId.value;
+  const ov = id !== null ? blockStyleOverrides.value[id] : undefined;
+  const det = id !== null ? domComputedCache.value[id] : undefined;
+  const b = activeBlock.value;
+  const hLvl = b ? getHeadingLevel(b) : null;
+  const freeDefaultSize = hLvl === 1 ? 16 : hLvl === 2 ? 14 : hLvl === 3 ? 12 : 11;
+
+  return {
+    fontFamily: ov?.font_family || det?.fontFamily || "",
+    fontSize: ov?.font_size ?? det?.fontSizePt ?? (isSafeEdit.value ? null : freeDefaultSize),
+    bold: ov?.bold ?? det?.bold ?? (hLvl !== null),
+    italic: ov?.italic ?? det?.italic ?? false,
+    underline: ov?.underline ?? det?.underline ?? false,
+    color: ov?.color || det?.color || "#0F172A",
+    align: ov?.align || det?.align || "left",
+  };
+});
+
+function patchActiveStyle(patch: Partial<WordBlockStyleOverride>, recordUndo = true) {
+  const id = activeBlockId.value;
+  if (id === null || stateError.value) return;
+  if (recordUndo) {
+    flushPendingTextUndo();
+    pushUndoSnapshot();
   }
-});
+  const cur = blockStyleOverrides.value[id] || {};
+  const next: WordBlockStyleOverride = { ...cur, ...patch };
+  for (const k of Object.keys(next) as Array<keyof WordBlockStyleOverride>) {
+    if (next[k] === undefined || next[k] === "") {
+      delete next[k];
+    }
+  }
+  if (!hasAnyStyleOverride(next)) {
+    const copy = { ...blockStyleOverrides.value };
+    delete copy[id];
+    blockStyleOverrides.value = copy;
+  } else {
+    blockStyleOverrides.value = { ...blockStyleOverrides.value, [id]: next };
+  }
+  if (isSafeEdit.value) {
+    const domEl = blockDomMap.get(id);
+    if (domEl) applyDomParagraphStyles(domEl, id);
+  } else {
+    void nextTick(() => {
+      const ta = freeRowRefs.get(id)?.querySelector("textarea");
+      if (ta) autoResizeFreeTextarea(ta);
+    });
+  }
+  emit("dirty", currentDirty());
+}
 
-onBeforeUnmount(() => {
-  if (flashTimer !== null) window.clearTimeout(flashTimer);
-  if (scrollRaf) window.cancelAnimationFrame(scrollRaf);
-});
+function toggleActiveStyle(key: "bold" | "italic" | "underline") {
+  if (activeBlockId.value === null) return;
+  const cur = activeFormatState.value[key];
+  patchActiveStyle({ [key]: !cur });
+}
 
+function stepActiveFontSize(delta: number) {
+  if (activeBlockId.value === null) return;
+  const base = activeFormatState.value.fontSize ?? 11;
+  const next = Math.min(72, Math.max(8, Math.round((base + delta) * 2) / 2));
+  patchActiveStyle({ font_size: next });
+}
+
+function setActiveHeadingLevel(lvlStr: string) {
+  const b = activeBlock.value;
+  if (!b || isSafeEdit.value) return;
+  const lvl = Number.parseInt(lvlStr, 10);
+  flushPendingTextUndo();
+  pushUndoSnapshot();
+  if (lvl >= 1 && lvl <= 3) {
+    b.style_hint = `Heading${lvl}`;
+    b.outline_level = lvl;
+  } else {
+    b.style_hint = "Normal";
+    b.outline_level = null;
+  }
+  void nextTick(() => {
+    const ta = freeRowRefs.get(b.id)?.querySelector("textarea");
+    if (ta) autoResizeFreeTextarea(ta);
+  });
+  emit("dirty", currentDirty());
+}
+
+// --- Statistics & Editing Helpers ---
 const totalChars = computed(() => {
   return draftBlocks.value.reduce((sum, b) => sum + b.text.replace(/\s+/g, "").length, 0);
+});
+
+const activeBlockPositionText = computed(() => {
+  const total = draftBlocks.value.length;
+  if (total === 0) return "0 段";
+  if (activeBlockId.value === null) return `共 ${total} 段`;
+  const idx = draftBlocks.value.findIndex((b) => b.id === activeBlockId.value);
+  return idx >= 0 ? `第 ${idx + 1} / ${total} 段` : `共 ${total} 段`;
 });
 
 watch(
@@ -656,77 +1211,32 @@ watch(
 function onBlockInput(b?: DocxBlock) {
   if (b && isSafeEdit.value) {
     const domEl = blockDomMap.get(b.id);
-    if (domEl) {
+    if (domEl && domEl !== activeEditableBlockEl) {
       applyTextToDomParagraph(domEl, b.text);
-      const orig = originalMap.value.get(b.id);
-      if (orig !== undefined && b.text !== orig) {
-        domEl.classList.add("docx-para-modified");
-      } else {
-        domEl.classList.remove("docx-para-modified");
-      }
+      applyDomParagraphStyles(domEl, b.id);
     }
   }
   emit("dirty", currentDirty());
-}
-
-function setBlockFontOverride(
-  blockId: number,
-  patch: { font_family?: string | undefined; font_size?: number | undefined }
-) {
-  const cur = blockStyleOverrides.value[blockId] || {};
-  const next = { ...cur, ...patch };
-  if (!next.font_family && !next.font_size) {
-    const copy = { ...blockStyleOverrides.value };
-    delete copy[blockId];
-    blockStyleOverrides.value = copy;
-  } else {
-    blockStyleOverrides.value = { ...blockStyleOverrides.value, [blockId]: next };
-  }
-  const cssFont = next.font_family ? fontFamilyToCss(next.font_family) : undefined;
-  const cssSize = next.font_size ? `${next.font_size}pt` : undefined;
-  if (inlineEdit.value?.blockId === blockId) {
-    if (patch.font_family !== undefined || "font_family" in patch) {
-      inlineEdit.value.fontFamily = cssFont || "inherit";
-    }
-    if (patch.font_size !== undefined || "font_size" in patch) {
-      inlineEdit.value.fontSize = cssSize || "14px";
-    }
-  }
-  const domEl = blockDomMap.get(blockId);
-  if (domEl) {
-    domEl.style.fontFamily = cssFont || "";
-    domEl.style.fontSize = cssSize || "";
-    const b = draftBlocks.value.find((x) => x.id === blockId);
-    const orig = originalMap.value.get(blockId);
-    if (next.font_family || next.font_size || (b && orig !== undefined && b.text !== orig)) {
-      domEl.classList.add("docx-para-modified");
-    } else {
-      domEl.classList.remove("docx-para-modified");
-    }
-  }
-  emit("dirty", currentDirty());
-}
-
-function onInlineTextareaBlur(e: FocusEvent) {
-  const next = e.relatedTarget as HTMLElement | null;
-  if (next && next.closest(".inline-edit-overlay")) {
-    return;
-  }
-  commitInlineEdit();
 }
 
 function resetBlock(b: DocxBlock) {
+  flushPendingTextUndo();
+  pushUndoSnapshot();
   const orig = originalMap.value.get(b.id);
   if (orig !== undefined) {
     b.text = orig;
-    if (inlineEdit.value?.blockId === b.id) {
-      inlineEdit.value.beforeText = orig;
-    }
-    if (blockStyleOverrides.value[b.id]) {
-      setBlockFontOverride(b.id, { font_family: undefined, font_size: undefined });
-    }
-    onBlockInput(b);
   }
+  if (blockStyleOverrides.value[b.id]) {
+    const copy = { ...blockStyleOverrides.value };
+    delete copy[b.id];
+    blockStyleOverrides.value = copy;
+  }
+  const domEl = blockDomMap.get(b.id);
+  if (domEl) {
+    applyTextToDomParagraph(domEl, b.text);
+    applyDomParagraphStyles(domEl, b.id);
+  }
+  emit("dirty", currentDirty());
 }
 
 function resetAllBlocks() {
@@ -734,21 +1244,19 @@ function resetAllBlocks() {
   if (!window.confirm(`确定撤销全部 ${changedUpdates.value.length} 处未保存修改吗？`)) {
     return;
   }
-  commitInlineEdit();
+  deactivateDomEditing(false);
+  flushPendingTextUndo();
+  pushUndoSnapshot();
   blockStyleOverrides.value = {};
   for (const b of draftBlocks.value) {
     const orig = originalMap.value.get(b.id);
+    if (orig !== undefined) {
+      b.text = orig;
+    }
     const domEl = blockDomMap.get(b.id);
     if (domEl) {
-      domEl.style.fontFamily = "";
-      domEl.style.fontSize = "";
-    }
-    if (orig !== undefined && b.text !== orig) {
-      b.text = orig;
-      if (domEl) {
-        applyTextToDomParagraph(domEl, orig);
-        domEl.classList.remove("docx-para-modified");
-      }
+      applyTextToDomParagraph(domEl, b.text);
+      applyDomParagraphStyles(domEl, b.id);
     }
   }
   emit("dirty", currentDirty());
@@ -756,7 +1264,10 @@ function resetAllBlocks() {
 
 function isBlockModified(b: DocxBlock): boolean {
   const orig = originalMap.value.get(b.id);
-  return orig !== undefined && orig !== b.text;
+  return (
+    (orig !== undefined && orig !== b.text) ||
+    hasAnyStyleOverride(blockStyleOverrides.value[b.id])
+  );
 }
 
 function blockLabel(b: DocxBlock): string {
@@ -768,7 +1279,7 @@ function blockLabel(b: DocxBlock): string {
   return `段落 #${b.id + 1}`;
 }
 
-// --- Navigation search & active outline tracking ---
+// --- Navigation Search & Replace ---
 const navSearchMatches = computed(() => {
   const q = navSearchQuery.value.trim().toLowerCase();
   if (!q) return [];
@@ -781,7 +1292,84 @@ const visibleNavSearchMatches = computed(() =>
 
 watch(navSearchQuery, () => {
   searchRenderLimit.value = 300;
+  activeSearchIdx.value = 0;
 });
+
+function jumpToSearchMatch(step: number) {
+  const matches = navSearchMatches.value;
+  if (matches.length === 0) return;
+  const idx =
+    ((activeSearchIdx.value + step) % matches.length + matches.length) % matches.length;
+  activeSearchIdx.value = idx;
+  void scrollToBlock(matches[idx].id, isSafeEdit.value && viewMode.value === "page");
+}
+
+function replaceCaseInsensitiveOnce(text: string, query: string, rep: string): string {
+  const idx = text.toLowerCase().indexOf(query.toLowerCase());
+  if (idx < 0) return text;
+  return text.slice(0, idx) + rep + text.slice(idx + query.length);
+}
+
+function replaceCaseInsensitiveAll(
+  text: string,
+  query: string,
+  rep: string
+): { next: string; count: number } {
+  const qLower = query.toLowerCase();
+  const tLower = text.toLowerCase();
+  let pos = 0;
+  let out = "";
+  let count = 0;
+  while (pos < text.length) {
+    const idx = tLower.indexOf(qLower, pos);
+    if (idx < 0) {
+      out += text.slice(pos);
+      break;
+    }
+    out += text.slice(pos, idx) + rep;
+    pos = idx + query.length;
+    count++;
+  }
+  return { next: out, count };
+}
+
+function replaceCurrentMatch() {
+  const q = navSearchQuery.value;
+  if (!q || navSearchMatches.value.length === 0 || stateError.value) return;
+  const safeIdx = Math.min(activeSearchIdx.value, navSearchMatches.value.length - 1);
+  const target = navSearchMatches.value[safeIdx];
+  if (!target) return;
+  deactivateDomEditing(false);
+  flushPendingTextUndo();
+  pushUndoSnapshot();
+  target.text = replaceCaseInsensitiveOnce(target.text, q, replaceQuery.value);
+  onBlockInput(target);
+  if (navSearchMatches.value.length > 0) {
+    const nextIdx = Math.min(safeIdx, navSearchMatches.value.length - 1);
+    activeSearchIdx.value = nextIdx;
+    void scrollToBlock(navSearchMatches.value[nextIdx].id);
+  }
+}
+
+function replaceAllMatches() {
+  const q = navSearchQuery.value;
+  if (!q || navSearchMatches.value.length === 0 || stateError.value) return;
+  deactivateDomEditing(false);
+  flushPendingTextUndo();
+  pushUndoSnapshot();
+  let totalCount = 0;
+  for (const b of draftBlocks.value) {
+    const res = replaceCaseInsensitiveAll(b.text, q, replaceQuery.value);
+    if (res.count > 0) {
+      b.text = res.next;
+      totalCount += res.count;
+      onBlockInput(b);
+    }
+  }
+  if (totalCount > 0) {
+    emit("notice", `已替换 ${totalCount} 处匹配内容`);
+  }
+}
 
 function splitHighlight(
   text: string,
@@ -795,7 +1383,6 @@ function splitHighlight(
   const firstIdx = lower.indexOf(qLower);
   if (firstIdx < 0) return [{ text: compact.slice(0, 120), hit: false }];
 
-  // Build snippet window around first match
   const start = Math.max(0, firstIdx - 28);
   const end = Math.min(compact.length, firstIdx + q.length + 72);
   const slice = compact.slice(start, end);
@@ -832,9 +1419,10 @@ function triggerFlash(blockId: number, el?: HTMLElement | null) {
   }, 1500);
 }
 
-async function scrollToBlock(blockId: number, startInlineEdit = false) {
-  commitInlineEdit();
+async function scrollToBlock(blockId: number, startEdit = false) {
+  deactivateDomEditing(false);
   activeOutlineId.value = blockId;
+  activeBlockId.value = blockId;
 
   if (!isSafeEdit.value) {
     const idx = draftBlocks.value.findIndex((b) => b.id === blockId);
@@ -846,25 +1434,24 @@ async function scrollToBlock(blockId: number, startInlineEdit = false) {
     if (rowEl) {
       rowEl.scrollIntoView({ behavior: "smooth", block: "center" });
       triggerFlash(blockId, rowEl);
-      if (startInlineEdit) {
+      if (startEdit && viewMode.value !== "reading") {
         rowEl.querySelector("textarea")?.focus();
       }
     }
     return;
   }
 
-  if (viewMode.value === "integrated" && hasPreview.value) {
+  if (viewMode.value !== "list" && hasPreview.value) {
     const domEl = blockDomMap.get(blockId);
     if (domEl) {
       domEl.scrollIntoView({ behavior: "smooth", block: "center" });
       triggerFlash(blockId, domEl);
-      if (startInlineEdit) {
+      if (startEdit && viewMode.value === "page") {
         await new Promise((r) => window.setTimeout(r, 120));
-        openInlineEdit(blockId, domEl);
+        startDomEditing(blockId, domEl);
       }
       return;
     }
-    // Unmapped paragraph fallback: switch to block list view and focus it
     viewMode.value = "list";
     filterText.value = "";
     await nextTick();
@@ -884,7 +1471,7 @@ async function scrollToBlock(blockId: number, startInlineEdit = false) {
   if (cardEl) {
     cardEl.scrollIntoView({ behavior: "smooth", block: "center" });
     triggerFlash(blockId, cardEl);
-    if (startInlineEdit) {
+    if (startEdit) {
       cardEl.querySelector("textarea")?.focus();
     }
   }
@@ -894,9 +1481,9 @@ let scrollRaf = 0;
 function updateActiveOutline() {
   if (outlineItems.value.length === 0) return;
   const scroller = isSafeEdit.value
-    ? viewMode.value === "integrated"
-      ? previewScrollEl.value
-      : blocksScrollEl.value
+    ? viewMode.value === "list"
+      ? blocksScrollEl.value
+      : previewScrollEl.value
     : freeScrollEl.value;
   if (!scroller) return;
 
@@ -904,9 +1491,9 @@ function updateActiveOutline() {
   let currentId = outlineItems.value[0].id;
   for (const item of outlineItems.value) {
     const el = isSafeEdit.value
-      ? viewMode.value === "integrated"
-        ? blockDomMap.get(item.id)
-        : listCardRefs.get(item.id)
+      ? viewMode.value === "list"
+        ? listCardRefs.get(item.id)
+        : blockDomMap.get(item.id)
       : freeRowRefs.get(item.id);
     if (!el) continue;
     if (el.getBoundingClientRect().top <= threshold) {
@@ -926,16 +1513,21 @@ function onWorkspaceScroll() {
   });
 }
 
-function openNavSearch() {
+function openNavSearch(withReplace = false) {
   navOpen.value = true;
   navTab.value = "search";
+  if (withReplace) showReplaceRow.value = true;
   void nextTick(() => {
-    navSearchInputEl.value?.focus();
-    navSearchInputEl.value?.select();
+    if (withReplace && navSearchQuery.value.trim()) {
+      replaceInputEl.value?.focus();
+    } else {
+      navSearchInputEl.value?.focus();
+      navSearchInputEl.value?.select();
+    }
   });
 }
 
-// List view filtering
+// --- List & Freeform Paper Editing ---
 const filteredBlocks = computed(() => {
   const q = filterText.value.trim().toLowerCase();
   return draftBlocks.value.filter((b) => {
@@ -951,68 +1543,300 @@ watch(filterText, () => {
 const visibleBlocks = computed(() => filteredBlocks.value.slice(0, blockRenderLimit.value));
 const visibleFreeBlocks = computed(() => draftBlocks.value.slice(0, blockRenderLimit.value));
 
-function addFreeBlock(isHeadingFlag = false) {
-  const nextId = draftBlocks.value.reduce((m, b) => Math.max(m, b.id), -1) + 1;
+function nextFreeBlockId(): number {
+  return draftBlocks.value.reduce((m, b) => Math.max(m, b.id), -1) + 1;
+}
+
+function autoResizeFreeTextarea(ta: HTMLTextAreaElement) {
+  ta.style.height = "auto";
+  ta.style.height = `${Math.max(24, ta.scrollHeight)}px`;
+}
+
+function resizeAllFreeTextareas() {
+  for (const rowEl of freeRowRefs.values()) {
+    const ta = rowEl.querySelector("textarea");
+    if (ta) autoResizeFreeTextarea(ta);
+  }
+}
+
+function freeParagraphStyle(b: DocxBlock): Record<string, string | undefined> {
+  const ov = blockStyleOverrides.value[b.id];
+  return {
+    fontFamily: ov?.font_family ? fontFamilyToCss(ov.font_family) : undefined,
+    fontSize: ov?.font_size ? `${ov.font_size}pt` : undefined,
+    fontWeight: ov?.bold === true ? "700" : ov?.bold === false ? "400" : undefined,
+    fontStyle: ov?.italic === true ? "italic" : ov?.italic === false ? "normal" : undefined,
+    textDecoration:
+      ov?.underline === true ? "underline" : ov?.underline === false ? "none" : undefined,
+    color: ov?.color || undefined,
+    textAlign: ov?.align || undefined,
+  };
+}
+
+function onFreeTextareaFocus(b: DocxBlock) {
+  activeBlockId.value = b.id;
+}
+
+function onFreeTextareaInput(b: DocxBlock, e: Event) {
+  const ta = e.target as HTMLTextAreaElement;
+  scheduleCoalescedTextUndo(b.id);
+  b.text = ta.value;
+  autoResizeFreeTextarea(ta);
+  emit("dirty", currentDirty());
+}
+
+function focusFreeBlockAt(blockId: number, caretOffset: number) {
+  void nextTick(() => {
+    const rowEl = freeRowRefs.get(blockId);
+    const ta = rowEl?.querySelector("textarea");
+    if (ta) {
+      autoResizeFreeTextarea(ta);
+      ta.focus();
+      const clamped = Math.min(Math.max(caretOffset, 0), ta.value.length);
+      ta.setSelectionRange(clamped, clamped);
+    }
+  });
+}
+
+function onFreeTextareaPaste(b: DocxBlock, idx: number, e: ClipboardEvent) {
+  const raw = e.clipboardData?.getData("text/plain");
+  if (!raw || (!raw.includes("\n") && !raw.includes("\r"))) return;
+  const lines = raw.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+  if (lines.length <= 1) return;
+
+  e.preventDefault();
+  const ta = e.target as HTMLTextAreaElement;
+  const start = ta.selectionStart ?? b.text.length;
+  const end = ta.selectionEnd ?? start;
+  const before = b.text.slice(0, start);
+  const after = b.text.slice(end);
+
+  flushPendingTextUndo();
+  pushUndoSnapshot();
+
+  b.text = before + lines[0];
+  let insertId = b.id;
+  const createdBlocks: DocxBlock[] = [];
+  let maxId = draftBlocks.value.reduce((m, x) => Math.max(m, x.id), -1);
+  for (let i = 1; i < lines.length; i++) {
+    maxId++;
+    const isLast = i === lines.length - 1;
+    const text = isLast ? lines[i] + after : lines[i];
+    insertId = maxId;
+    createdBlocks.push({
+      id: maxId,
+      kind: "paragraph",
+      text,
+      style_hint: "Normal",
+      outline_level: null,
+    });
+  }
+  blockRenderLimit.value = Math.max(
+    blockRenderLimit.value,
+    draftBlocks.value.length + createdBlocks.length
+  );
+  draftBlocks.value.splice(idx + 1, 0, ...createdBlocks);
+  activeBlockId.value = insertId;
+  emit("dirty", currentDirty());
+  focusFreeBlockAt(insertId, lines[lines.length - 1].length);
+}
+
+function onFreeTextareaKeydown(b: DocxBlock, idx: number, e: KeyboardEvent) {
+  const mod = e.ctrlKey || e.metaKey;
+  if (mod && e.key.toLowerCase() === "b") {
+    e.preventDefault();
+    toggleActiveStyle("bold");
+    return;
+  }
+  if (mod && e.key.toLowerCase() === "i") {
+    e.preventDefault();
+    toggleActiveStyle("italic");
+    return;
+  }
+  if (mod && e.key.toLowerCase() === "u") {
+    e.preventDefault();
+    toggleActiveStyle("underline");
+    return;
+  }
+  if (mod && e.key.toLowerCase() === "z" && !e.shiftKey) {
+    e.preventDefault();
+    undoWord();
+    return;
+  }
+  if (mod && (e.key.toLowerCase() === "y" || (e.shiftKey && e.key.toLowerCase() === "z"))) {
+    e.preventDefault();
+    redoWord();
+    return;
+  }
+
+  const ta = e.target as HTMLTextAreaElement;
+  const selStart = ta.selectionStart ?? 0;
+  const selEnd = ta.selectionEnd ?? selStart;
+
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    flushPendingTextUndo();
+    pushUndoSnapshot();
+    const before = b.text.slice(0, selStart);
+    const after = b.text.slice(selEnd);
+    b.text = before;
+    const newId = nextFreeBlockId();
+    const wasHeading = isHeading(b);
+    const inheritHeading = wasHeading && after.length > 0 && before.length === 0;
+    const newBlock: DocxBlock = {
+      id: newId,
+      kind: "paragraph",
+      text: after,
+      style_hint: inheritHeading ? b.style_hint : "Normal",
+      outline_level: inheritHeading ? b.outline_level : null,
+    };
+    if (inheritHeading) {
+      b.style_hint = "Normal";
+      b.outline_level = null;
+    }
+    blockRenderLimit.value = Math.max(blockRenderLimit.value, draftBlocks.value.length + 1);
+    draftBlocks.value.splice(idx + 1, 0, newBlock);
+    activeBlockId.value = newId;
+    void nextTick(() => resizeAllFreeTextareas());
+    emit("dirty", currentDirty());
+    focusFreeBlockAt(newId, 0);
+    return;
+  }
+
+  if (e.key === "Backspace" && selStart === 0 && selEnd === 0) {
+    if (isHeading(b)) {
+      e.preventDefault();
+      flushPendingTextUndo();
+      pushUndoSnapshot();
+      b.style_hint = "Normal";
+      b.outline_level = null;
+      void nextTick(() => autoResizeFreeTextarea(ta));
+      emit("dirty", currentDirty());
+      return;
+    }
+    if (idx > 0) {
+      e.preventDefault();
+      flushPendingTextUndo();
+      pushUndoSnapshot();
+      const prev = draftBlocks.value[idx - 1];
+      const joinOffset = prev.text.length;
+      prev.text += b.text;
+      draftBlocks.value.splice(idx, 1);
+      activeBlockId.value = prev.id;
+      void nextTick(() => resizeAllFreeTextareas());
+      emit("dirty", currentDirty());
+      focusFreeBlockAt(prev.id, joinOffset);
+    }
+    return;
+  }
+
+  if (e.key === "ArrowUp" && selStart === 0 && selEnd === 0 && idx > 0) {
+    e.preventDefault();
+    const prev = draftBlocks.value[idx - 1];
+    activeBlockId.value = prev.id;
+    focusFreeBlockAt(prev.id, prev.text.length);
+    return;
+  }
+
+  if (
+    e.key === "ArrowDown" &&
+    selStart === ta.value.length &&
+    selEnd === ta.value.length &&
+    idx < draftBlocks.value.length - 1
+  ) {
+    e.preventDefault();
+    const next = draftBlocks.value[idx + 1];
+    activeBlockId.value = next.id;
+    focusFreeBlockAt(next.id, 0);
+  }
+}
+
+function addFreeBlock(headingLevel = 0) {
+  flushPendingTextUndo();
+  pushUndoSnapshot();
+  const nextId = nextFreeBlockId();
   blockRenderLimit.value = Math.max(blockRenderLimit.value, draftBlocks.value.length + 1);
   draftBlocks.value.push({
     id: nextId,
     kind: "paragraph",
     text: "",
-    style_hint: isHeadingFlag ? "Heading1" : "Normal",
-    outline_level: isHeadingFlag ? 1 : null,
+    style_hint: headingLevel > 0 ? `Heading${headingLevel}` : "Normal",
+    outline_level: headingLevel > 0 ? headingLevel : null,
   });
+  activeBlockId.value = nextId;
   emit("dirty", currentDirty());
-}
-
-function removeFreeBlock(idx: number) {
-  const block = draftBlocks.value[idx];
-  if (
-    block &&
-    block.text.trim() !== "" &&
-    !window.confirm("确定删除这一段吗？删除后无法撤销。")
-  ) {
-    return;
-  }
-  draftBlocks.value.splice(idx, 1);
-  emit("dirty", currentDirty());
-}
-
-function toggleHeading(b: DocxBlock) {
-  const nextHeading = !isHeading(b);
-  b.style_hint = nextHeading ? "Heading1" : "Normal";
-  b.outline_level = nextHeading ? 1 : null;
-  emit("dirty", currentDirty());
+  focusFreeBlockAt(nextId, 0);
 }
 
 function getPendingUpdates() {
-  commitInlineEdit();
+  deactivateDomEditing(false);
   return changedUpdates.value;
 }
 
-function getFreeformBlocks() {
+function getFreeformBlocks(): CreateDocxBlock[] {
   return draftBlocks.value.map((b) => {
     const ov = blockStyleOverrides.value[b.id];
+    const lvl = getHeadingLevel(b);
     return {
       text: b.text,
-      is_heading: isHeading(b),
+      is_heading: lvl !== null,
+      heading_level: lvl && lvl >= 1 && lvl <= 3 ? lvl : null,
       font_family: ov?.font_family || null,
       font_size: ov?.font_size ?? null,
+      bold: ov?.bold ?? null,
+      italic: ov?.italic ?? null,
+      underline: ov?.underline ?? null,
+      color: ov?.color || null,
+      align: ov?.align || null,
     };
   });
 }
 
-async function switchToPreview() {
-  commitInlineEdit();
-  viewMode.value = "integrated";
-  await nextTick();
-  await renderDocxPreview();
+// --- View Switching, Reading Mode & Zoom ---
+async function setViewMode(mode: WordViewMode) {
+  deactivateDomEditing(false);
+  if (mode === "reading" && viewMode.value !== "reading") {
+    navOpen.value = false;
+  }
+  viewMode.value = mode;
+  if (mode !== "list") {
+    await nextTick();
+    if (hasPreview.value) {
+      await renderDocxPreview();
+    } else if (!isSafeEdit.value) {
+      resizeAllFreeTextareas();
+    }
+  }
 }
 
-/**
- * Only fall back to draft printing if preview is unavailable or an unmapped
- * paragraph (outside normal <article><p>) has unsaved edits. Mapped inline
- * edits are already synced live into the rendered docx-preview DOM.
- */
+function fitPageWidth() {
+  const scroller = isSafeEdit.value ? previewScrollEl.value : freeScrollEl.value;
+  if (!scroller) return;
+  const pageEl = isSafeEdit.value
+    ? (previewHost.value?.querySelector("section.docx") as HTMLElement | null)
+    : (scroller.querySelector(".word-paper-editor") as HTMLElement | null);
+  const avail = Math.max(320, scroller.clientWidth - 48);
+  const pageW = pageEl ? Math.max(320, pageEl.offsetWidth) : 794;
+  const ratio = Math.round(((avail / pageW) * 100) / 5) * 5;
+  zoom.value = Math.min(180, Math.max(60, ratio));
+}
+
+function onPreviewWheel(e: WheelEvent) {
+  if (!e.ctrlKey && !e.metaKey) return;
+  e.preventDefault();
+  const delta = e.deltaY < 0 ? 10 : -10;
+  zoom.value = Math.min(200, Math.max(50, zoom.value + delta));
+}
+
+function onWorkspaceKeydown(e: KeyboardEvent) {
+  if (e.key === "Escape" && viewMode.value === "reading") {
+    e.preventDefault();
+    e.stopPropagation();
+    void setViewMode("page");
+  }
+}
+
+// --- Print Preview & System Print ---
 const hasUnmappedModified = computed(() =>
   changedUpdates.value.some((u) => !mappedBlockIds.value.has(u.id))
 );
@@ -1022,9 +1846,9 @@ const printUsesDraft = computed(
 );
 
 async function prepareForPrint(): Promise<void> {
-  commitInlineEdit();
-  if (hasPreview.value && !printUsesDraft.value) {
-    await switchToPreview();
+  deactivateDomEditing(false);
+  if (hasPreview.value && !printUsesDraft.value && viewMode.value === "list") {
+    await setViewMode("page");
   }
   await nextTick();
 }
@@ -1032,6 +1856,10 @@ async function prepareForPrint(): Promise<void> {
 function cleanSectionHtmlForPrint(sec: Element): string {
   const clone = sec.cloneNode(true) as HTMLElement;
   clone.classList.remove("print-page-excluded");
+  clone.querySelectorAll("[contenteditable]").forEach((el) => {
+    el.removeAttribute("contenteditable");
+    el.removeAttribute("spellcheck");
+  });
   clone.querySelectorAll("[data-block-id]").forEach((el) => {
     el.removeAttribute("data-block-id");
     el.removeAttribute("title");
@@ -1046,7 +1874,7 @@ function cleanSectionHtmlForPrint(sec: Element): string {
 }
 
 async function getPrintPreviewData(): Promise<PrintPreviewPayload> {
-  commitInlineEdit();
+  deactivateDomEditing(false);
   if (hasPreview.value && !printUsesDraft.value) {
     await renderDocxPreview();
     await nextTick();
@@ -1084,6 +1912,7 @@ function applyPrintPageFilter(selectedPages: Set<number> | null) {
   });
 }
 
+// --- Context Menu ---
 const wordCtxMenu = ref<{ open: boolean; x: number; y: number; items: ContextMenuItem[] }>({
   open: false,
   x: 0,
@@ -1096,13 +1925,13 @@ async function copyWordText(text: string) {
     await navigator.clipboard.writeText(text);
     emit("notice", "已复制到剪贴板");
   } catch {
-    emit("notice", "无法写入系统剪贴板");
+    emit("notice", "复制失败：请手动选中后按 Ctrl+C 复制。");
   }
 }
 
 function onWordContextMenu(e: MouseEvent) {
   const target = e.target as HTMLElement | null;
-  if (target?.closest("input, textarea, [contenteditable='true']")) {
+  if (target?.closest("input, textarea, [contenteditable='plaintext-only'], [contenteditable='true']")) {
     return;
   }
   e.preventDefault();
@@ -1118,11 +1947,17 @@ function onWordContextMenu(e: MouseEvent) {
   const selectedText = (window.getSelection()?.toString() || "").trim();
   const items: ContextMenuItem[] = [];
 
-  if (isSafeEdit.value && hasPreview.value && viewMode.value === "integrated" && targetBlock && blockEl) {
+  if (
+    isSafeEdit.value &&
+    hasPreview.value &&
+    viewMode.value === "page" &&
+    targetBlock &&
+    blockEl
+  ) {
     items.push({
       id: "word-inline-edit",
-      label: "原地改字",
-      action: () => openInlineEdit(targetBlock.id, blockEl),
+      label: "在此处编辑",
+      action: () => startDomEditing(targetBlock.id, blockEl, e.clientX, e.clientY),
     });
   }
 
@@ -1149,11 +1984,11 @@ function onWordContextMenu(e: MouseEvent) {
     });
   }
 
-  if (!isSafeEdit.value) {
+  if (!isSafeEdit.value && viewMode.value !== "reading") {
     items.push({
       id: "word-add-para",
-      label: "添加新段落",
-      action: () => addFreeBlock(false),
+      label: "在末尾添加新段落",
+      action: () => addFreeBlock(0),
     });
   }
 
@@ -1164,12 +1999,18 @@ function onWordContextMenu(e: MouseEvent) {
   items.push(
     {
       id: "word-find",
-      label: "在文档中查找",
+      label: "在文档中查找与替换",
       shortcut: "Ctrl+F",
       action: () => {
         if (selectedText) navSearchQuery.value = selectedText.slice(0, 60);
-        openNavSearch();
+        openNavSearch(false);
       },
+    },
+    {
+      id: "word-reading-toggle",
+      label: viewMode.value === "reading" ? "退出阅读模式" : "专注阅读模式",
+      checked: viewMode.value === "reading",
+      action: () => void setViewMode(viewMode.value === "reading" ? "page" : "reading"),
     },
     {
       id: "word-nav-toggle",
@@ -1184,17 +2025,22 @@ function onWordContextMenu(e: MouseEvent) {
       label: `页面缩放 (${zoom.value}%)`,
       children: [
         {
+          id: "word-zoom-fit",
+          label: "适合页宽",
+          action: () => fitPageWidth(),
+        },
+        {
           id: "word-zoom-in",
           label: "放大 +10%",
           action: () => {
-            zoom.value = Math.min(180, zoom.value + 10);
+            zoom.value = Math.min(200, zoom.value + 10);
           },
         },
         {
           id: "word-zoom-out",
           label: "缩小 -10%",
           action: () => {
-            zoom.value = Math.max(60, zoom.value - 10);
+            zoom.value = Math.max(50, zoom.value - 10);
           },
         },
         {
@@ -1218,23 +2064,47 @@ function onWordContextMenu(e: MouseEvent) {
   wordCtxMenu.value = { open: true, x: e.clientX, y: e.clientY, items };
 }
 
+watch(zoom, () => {
+  if (!isSafeEdit.value) {
+    void nextTick(() => resizeAllFreeTextareas());
+  }
+});
+
+onMounted(async () => {
+  syncDraftFromProps();
+  maybeAutoOpenNav();
+  await nextTick();
+  if (hasPreview.value) {
+    await renderDocxPreview();
+  } else if (!isSafeEdit.value) {
+    resizeAllFreeTextareas();
+  }
+});
+
+onBeforeUnmount(() => {
+  deactivateDomEditing(false);
+  if (flashTimer !== null) window.clearTimeout(flashTimer);
+  if (textUndoCommitTimer !== null) window.clearTimeout(textUndoCommitTimer);
+  if (scrollRaf) window.cancelAnimationFrame(scrollRaf);
+});
+
 defineExpose({
   getPendingUpdates,
   getFreeformBlocks,
   hasPreview,
-  switchToPreview,
+  switchToPreview: () => setViewMode("page"),
   prepareForPrint,
   getPrintPreviewData,
   applyPrintPageFilter,
   printUsesDraft,
   stateError,
   openNavSearch,
-  commitInlineEdit,
+  commitInlineEdit: () => deactivateDomEditing(false),
 });
 </script>
 
 <template>
-  <div class="word-workspace">
+  <div class="word-workspace" tabindex="-1" @keydown="onWorkspaceKeydown">
     <div v-if="data.notice" class="notice-banner no-print">
       <Info :size="14" />
       <span>{{ data.notice }}</span>
@@ -1253,12 +2123,17 @@ defineExpose({
       <span>{{ stateError }}</span>
     </div>
 
-    <!-- Unified Word subbar -->
-    <div class="word-subbar no-print">
+    <!-- Word / WPS Unified Home Format Toolbar (hidden in focused Reading mode) -->
+    <div
+      v-if="viewMode !== 'reading'"
+      class="word-home-bar no-print"
+      @click.self="colorMenuOpen = false"
+    >
       <button
+        type="button"
         class="btn btn-outline btn-xs"
         :class="{ 'nav-active': navOpen }"
-        title="显示/隐藏文档导航视图 (Ctrl+F 查找)"
+        title="显示/隐藏文档导航视图 (Ctrl+F)"
         @click="navOpen = !navOpen"
       >
         <PanelLeft :size="14" />
@@ -1266,64 +2141,309 @@ defineExpose({
         <span v-if="outlineItems.length > 0" class="nav-count">{{ outlineItems.length }}</span>
       </button>
 
-      <template v-if="isSafeEdit">
-        <div v-if="hasPreview && viewMode === 'integrated'" class="inline-tip-pill">
-          <FileText :size="12" />
-          <span>阅读即编辑 · 单击段落直接改字</span>
-        </div>
-        <div v-else class="free-mode-label">
-          <Edit3 :size="13" />
-          <span>段落列表改字</span>
-        </div>
-      </template>
-      <div v-else class="free-mode-label">
-        <Edit3 :size="14" />
-        <span>{{ data.mode === "new_doc" ? "新建文档编辑" : "DOC 文本编辑（另存为 .docx）" }}</span>
+      <div class="fmt-group">
+        <button
+          type="button"
+          class="fmt-btn"
+          :disabled="undoStack.length === 0"
+          title="撤销 (Ctrl+Z)"
+          @mousedown.prevent
+          @click="undoWord"
+        >
+          <Undo2 :size="14" />
+        </button>
+        <button
+          type="button"
+          class="fmt-btn"
+          :disabled="redoStack.length === 0"
+          title="重做 (Ctrl+Y)"
+          @mousedown.prevent
+          @click="redoWord"
+        >
+          <Redo2 :size="14" />
+        </button>
       </div>
 
-      <div class="spacer"></div>
+      <span class="bar-divider" />
+
+      <!-- Format Controls -->
+      <div class="fmt-group" :class="{ disabled: activeBlockId === null || viewMode === 'list' }">
+        <select
+          v-if="!isSafeEdit"
+          class="fmt-select style-select"
+          :disabled="activeBlockId === null"
+          :value="activeHeadingValue"
+          aria-label="段落样式"
+          title="段落样式"
+          @mousedown.stop
+          @change="setActiveHeadingLevel(($event.target as HTMLSelectElement).value)"
+        >
+          <option value="0">正文</option>
+          <option value="1">标题 1</option>
+          <option value="2">标题 2</option>
+          <option value="3">标题 3</option>
+        </select>
+
+        <select
+          class="fmt-select font-select"
+          :disabled="activeBlockId === null || viewMode === 'list'"
+          :value="activeFormatState.fontFamily"
+          aria-label="字体"
+          title="段落字体"
+          @mousedown.stop
+          @change="
+            patchActiveStyle({
+              font_family: ($event.target as HTMLSelectElement).value || undefined,
+            })
+          "
+        >
+          <option value="">{{ isSafeEdit ? "原字体" : "默认字体" }}</option>
+          <option
+            v-if="
+              activeFormatState.fontFamily &&
+              !pinnedFonts.some((f) => f.family === activeFormatState.fontFamily) &&
+              !installedFonts.some((f) => f.family === activeFormatState.fontFamily)
+            "
+            :value="activeFormatState.fontFamily"
+          >
+            {{ activeFormatState.fontFamily }}
+          </option>
+          <optgroup label="常用办公字体">
+            <option v-for="f in pinnedFonts" :key="`wp-${f.family}`" :value="f.family">
+              {{ f.label }}
+            </option>
+          </optgroup>
+          <optgroup v-if="installedFonts.length > 0" label="本机已安装字体">
+            <option v-for="f in installedFonts" :key="`ws-${f.family}`" :value="f.family">
+              {{ f.label }}
+            </option>
+          </optgroup>
+        </select>
+
+        <select
+          class="fmt-select size-select"
+          :disabled="activeBlockId === null || viewMode === 'list'"
+          :value="activeFormatState.fontSize ?? ''"
+          aria-label="字号"
+          title="段落字号 (pt)"
+          @mousedown.stop
+          @change="
+            patchActiveStyle({
+              font_size: ($event.target as HTMLSelectElement).value
+                ? Number(($event.target as HTMLSelectElement).value)
+                : undefined,
+            })
+          "
+        >
+          <option value="">{{ isSafeEdit ? "原字号" : "默认" }}</option>
+          <option
+            v-if="
+              activeFormatState.fontSize !== null &&
+              !WORD_FONT_SIZES.includes(activeFormatState.fontSize)
+            "
+            :value="activeFormatState.fontSize"
+          >
+            {{ activeFormatState.fontSize }}pt
+          </option>
+          <option v-for="sz in WORD_FONT_SIZES" :key="`wsz-${sz}`" :value="sz">
+            {{ sz }}pt
+          </option>
+        </select>
+
+        <button
+          type="button"
+          class="fmt-btn text-step"
+          :disabled="activeBlockId === null || viewMode === 'list'"
+          title="增大字号"
+          @mousedown.prevent
+          @click="stepActiveFontSize(1)"
+        >
+          A+
+        </button>
+        <button
+          type="button"
+          class="fmt-btn text-step"
+          :disabled="activeBlockId === null || viewMode === 'list'"
+          title="减小字号"
+          @mousedown.prevent
+          @click="stepActiveFontSize(-1)"
+        >
+          A-
+        </button>
+      </div>
+
+      <span class="bar-divider" />
+
+      <div class="fmt-group">
+        <button
+          type="button"
+          class="fmt-btn"
+          :class="{ active: activeBlockId !== null && activeFormatState.bold }"
+          :disabled="activeBlockId === null || viewMode === 'list'"
+          title="加粗 (Ctrl+B)"
+          @mousedown.prevent
+          @click="toggleActiveStyle('bold')"
+        >
+          <Bold :size="14" />
+        </button>
+        <button
+          type="button"
+          class="fmt-btn"
+          :class="{ active: activeBlockId !== null && activeFormatState.italic }"
+          :disabled="activeBlockId === null || viewMode === 'list'"
+          title="斜体 (Ctrl+I)"
+          @mousedown.prevent
+          @click="toggleActiveStyle('italic')"
+        >
+          <Italic :size="14" />
+        </button>
+        <button
+          type="button"
+          class="fmt-btn"
+          :class="{ active: activeBlockId !== null && activeFormatState.underline }"
+          :disabled="activeBlockId === null || viewMode === 'list'"
+          title="下划线 (Ctrl+U)"
+          @mousedown.prevent
+          @click="toggleActiveStyle('underline')"
+        >
+          <Underline :size="14" />
+        </button>
+
+        <div class="color-picker-wrap">
+          <button
+            type="button"
+            class="fmt-btn color-btn"
+            :disabled="activeBlockId === null || viewMode === 'list'"
+            title="文字颜色"
+            @mousedown.prevent
+            @click="colorMenuOpen = !colorMenuOpen"
+          >
+            <Palette :size="13" />
+            <span
+              class="color-indicator"
+              :style="{ background: activeFormatState.color || '#0F172A' }"
+            />
+          </button>
+          <div v-if="colorMenuOpen" class="word-color-pop" @mousedown.prevent>
+            <div class="color-swatches">
+              <button
+                v-for="c in WORD_PALETTE"
+                :key="c"
+                type="button"
+                class="color-swatch"
+                :style="{ background: c }"
+                :title="c"
+                @click="
+                  patchActiveStyle({ color: c });
+                  colorMenuOpen = false;
+                "
+              />
+            </div>
+            <button
+              type="button"
+              class="color-reset-btn"
+              @click="
+                patchActiveStyle({ color: undefined });
+                colorMenuOpen = false;
+              "
+            >
+              恢复默认颜色
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <span class="bar-divider" />
+
+      <div class="fmt-group">
+        <button
+          type="button"
+          class="fmt-btn"
+          :class="{ active: activeBlockId !== null && activeFormatState.align === 'left' }"
+          :disabled="activeBlockId === null || viewMode === 'list'"
+          title="左对齐"
+          @mousedown.prevent
+          @click="patchActiveStyle({ align: 'left' })"
+        >
+          <AlignLeft :size="14" />
+        </button>
+        <button
+          type="button"
+          class="fmt-btn"
+          :class="{ active: activeBlockId !== null && activeFormatState.align === 'center' }"
+          :disabled="activeBlockId === null || viewMode === 'list'"
+          title="居中对齐"
+          @mousedown.prevent
+          @click="patchActiveStyle({ align: 'center' })"
+        >
+          <AlignCenter :size="14" />
+        </button>
+        <button
+          type="button"
+          class="fmt-btn"
+          :class="{ active: activeBlockId !== null && activeFormatState.align === 'right' }"
+          :disabled="activeBlockId === null || viewMode === 'list'"
+          title="右对齐"
+          @mousedown.prevent
+          @click="patchActiveStyle({ align: 'right' })"
+        >
+          <AlignRight :size="14" />
+        </button>
+        <button
+          type="button"
+          class="fmt-btn"
+          :class="{ active: activeBlockId !== null && activeFormatState.align === 'justify' }"
+          :disabled="activeBlockId === null || viewMode === 'list'"
+          title="两端对齐"
+          @mousedown.prevent
+          @click="patchActiveStyle({ align: 'justify' })"
+        >
+          <AlignJustify :size="14" />
+        </button>
+      </div>
+
+      <div class="spacer" />
+
+      <button
+        v-if="isSafeEdit && activeBlock && isBlockModified(activeBlock)"
+        type="button"
+        class="btn btn-outline btn-xs"
+        title="还原当前段落的文字与格式"
+        @mousedown.prevent
+        @click="resetBlock(activeBlock)"
+      >
+        <RotateCcw :size="12" />
+        <span>还原此段</span>
+      </button>
+
+      <button
+        type="button"
+        class="btn btn-outline btn-xs"
+        title="查找与替换 (Ctrl+H)"
+        @click="openNavSearch(true)"
+      >
+        <Replace :size="13" />
+        <span>查找替换</span>
+      </button>
 
       <template v-if="isSafeEdit && changedUpdates.length > 0">
         <button
+          type="button"
           class="btn btn-outline btn-xs"
           title="撤销全部未保存修改"
           @click="resetAllBlocks"
         >
           <RotateCcw :size="12" />
-          全部还原
+          <span>全部还原</span>
         </button>
         <button
+          type="button"
           class="btn btn-primary btn-xs"
           :disabled="Boolean(stateError)"
           @click="emit('apply-patch', getPendingUpdates())"
         >
           <Check :size="13" />
-          应用并保存 ({{ changedUpdates.length }})
-        </button>
-      </template>
-
-      <template v-if="isSafeEdit && hasPreview && viewMode === 'integrated'">
-        <button class="btn btn-icon" @click="zoom = Math.max(60, zoom - 10)" title="缩小">
-          <ZoomOut :size="14" />
-        </button>
-        <span class="zoom-label">{{ zoom }}%</span>
-        <button class="btn btn-icon" @click="zoom = Math.min(180, zoom + 10)" title="放大">
-          <ZoomIn :size="14" />
-        </button>
-      </template>
-
-      <template v-if="isSafeEdit && hasPreview">
-        <button
-          class="btn btn-outline btn-xs"
-          :title="viewMode === 'integrated' ? '切换到纯段落列表视图' : '返回一体化阅读改字视图'"
-          @click="
-            viewMode === 'integrated'
-              ? (commitInlineEdit(), (viewMode = 'list'))
-              : switchToPreview()
-          "
-        >
-          <component :is="viewMode === 'integrated' ? ListTree : Eye" :size="13" />
-          <span>{{ viewMode === "integrated" ? "段落列表" : "阅读视图" }}</span>
+          <span>应用并保存 ({{ changedUpdates.length }})</span>
         </button>
       </template>
 
@@ -1335,10 +2455,10 @@ defineExpose({
       </template>
 
       <template v-if="!isSafeEdit">
-        <button class="btn btn-outline btn-xs" @click="addFreeBlock(true)">
+        <button type="button" class="btn btn-outline btn-xs" @click="addFreeBlock(1)">
           <Plus :size="12" />添加标题
         </button>
-        <button class="btn btn-outline btn-xs" @click="addFreeBlock(false)">
+        <button type="button" class="btn btn-outline btn-xs" @click="addFreeBlock(0)">
           <Plus :size="12" />添加段落
         </button>
       </template>
@@ -1349,6 +2469,7 @@ defineExpose({
       <aside v-if="navOpen" class="word-nav-pane no-print" aria-label="文档导航视图">
         <div class="nav-tabs" role="tablist">
           <button
+            type="button"
             class="nav-tab"
             :class="{ active: navTab === 'outline' }"
             @click="navTab = 'outline'"
@@ -1356,14 +2477,16 @@ defineExpose({
             目录
           </button>
           <button
+            type="button"
             class="nav-tab"
             :class="{ active: navTab === 'search' }"
             @click="navTab = 'search'"
           >
-            查找
+            查找替换
           </button>
           <button
             v-if="isSafeEdit"
+            type="button"
             class="nav-tab"
             :class="{ active: navTab === 'modified' }"
             @click="navTab = 'modified'"
@@ -1375,37 +2498,65 @@ defineExpose({
           </button>
         </div>
 
-        <!-- Tab 1: Outline -->
+        <!-- Tab 1: Collapsible Outline -->
         <div v-if="navTab === 'outline'" class="nav-content">
           <div v-if="outlineItems.length === 0" class="nav-empty">
             <p>未检测到 Word 标题样式（标题 1–6）。</p>
-            <button class="btn btn-outline btn-xs" @click="openNavSearch">
+            <button type="button" class="btn btn-outline btn-xs" @click="openNavSearch(false)">
               <Search :size="12" />
               使用全文查找定位
             </button>
           </div>
-          <ul v-else class="outline-list">
-            <li v-for="item in outlineItems" :key="item.id">
+          <template v-else>
+            <div v-if="outlineItems.some((x) => x.hasChildren)" class="outline-actions">
               <button
-                class="outline-item"
-                :class="{
-                  active: activeOutlineId === item.id,
-                  modified:
-                    originalMap.get(item.id) !== undefined &&
-                    draftBlocks.find((b) => b.id === item.id)?.text !== originalMap.get(item.id),
-                }"
-                :style="{ paddingLeft: `${10 + (item.level - 1) * 14}px` }"
-                :title="item.text"
-                @click="scrollToBlock(item.id)"
+                type="button"
+                class="outline-action-link"
+                @click="setAllOutlinesCollapsed(false)"
               >
-                <span class="outline-lvl">H{{ item.level }}</span>
-                <span class="outline-text">{{ item.text }}</span>
+                全部展开
               </button>
-            </li>
-          </ul>
+              <button
+                type="button"
+                class="outline-action-link"
+                @click="setAllOutlinesCollapsed(true)"
+              >
+                全部折叠
+              </button>
+            </div>
+            <ul class="outline-list">
+              <li v-for="item in visibleOutlineItems" :key="item.id">
+                <button
+                  type="button"
+                  class="outline-item"
+                  :class="{
+                    active: activeOutlineId === item.id,
+                    modified:
+                      originalMap.get(item.id) !== undefined &&
+                      draftBlocks.find((b) => b.id === item.id)?.text !== originalMap.get(item.id),
+                  }"
+                  :style="{ paddingLeft: `${8 + (item.level - 1) * 12}px` }"
+                  :title="item.text"
+                  @click="scrollToBlock(item.id)"
+                >
+                  <span
+                    v-if="item.hasChildren"
+                    class="outline-chevron"
+                    @click.stop="toggleOutlineCollapse(item.id)"
+                  >
+                    <ChevronRight v-if="item.collapsed" :size="12" />
+                    <ChevronDown v-else :size="12" />
+                  </span>
+                  <span v-else class="outline-chevron-spacer" />
+                  <span class="outline-lvl">H{{ item.level }}</span>
+                  <span class="outline-text">{{ item.text }}</span>
+                </button>
+              </li>
+            </ul>
+          </template>
         </div>
 
-        <!-- Tab 2: Search -->
+        <!-- Tab 2: Find & Replace -->
         <div v-else-if="navTab === 'search'" class="nav-content">
           <div class="nav-search-box">
             <Search :size="13" />
@@ -1413,29 +2564,98 @@ defineExpose({
               ref="navSearchInputEl"
               v-model="navSearchQuery"
               placeholder="查找正文或表格内容..."
+              @keydown.enter.exact.prevent="jumpToSearchMatch(1)"
+              @keydown.enter.shift.prevent="jumpToSearchMatch(-1)"
               @keydown.esc="navSearchQuery = ''"
             />
             <button
               v-if="navSearchQuery"
+              type="button"
               class="nav-clear-btn"
               title="清空"
               @click="navSearchQuery = ''"
             >
               <X :size="12" />
             </button>
+            <button
+              type="button"
+              class="nav-clear-btn"
+              :class="{ active: showReplaceRow }"
+              title="展开/收起替换"
+              @click="showReplaceRow = !showReplaceRow"
+            >
+              <Replace :size="12" />
+            </button>
+          </div>
+
+          <div v-if="showReplaceRow" class="nav-replace-box">
+            <div class="nav-search-box">
+              <Replace :size="13" />
+              <input
+                ref="replaceInputEl"
+                v-model="replaceQuery"
+                placeholder="替换为..."
+                @keydown.enter.exact.prevent="replaceCurrentMatch"
+              />
+            </div>
+            <div class="nav-replace-actions">
+              <button
+                type="button"
+                class="btn btn-outline btn-xs"
+                :disabled="!navSearchQuery.trim() || navSearchMatches.length === 0"
+                @click="replaceCurrentMatch"
+              >
+                替换当前
+              </button>
+              <button
+                type="button"
+                class="btn btn-primary btn-xs"
+                :disabled="!navSearchQuery.trim() || navSearchMatches.length === 0"
+                @click="replaceAllMatches"
+              >
+                全部替换
+              </button>
+            </div>
           </div>
 
           <div v-if="!navSearchQuery.trim()" class="nav-empty">
-            <p>输入关键词定位段落，点击结果可直达页面位置并改字。</p>
+            <p>输入关键词定位段落，Enter 跳至下一处，点右侧图标展开替换。</p>
           </div>
           <div v-else-if="navSearchMatches.length === 0" class="nav-empty">
             <p>未找到包含“{{ navSearchQuery }}”的内容。</p>
           </div>
           <template v-else>
-            <div class="nav-search-meta">共找到 {{ navSearchMatches.length }} 处</div>
+            <div class="nav-search-meta-row">
+              <span>
+                共 {{ navSearchMatches.length }} 处（{{ Math.min(activeSearchIdx + 1, navSearchMatches.length) }}/{{ navSearchMatches.length }}）
+              </span>
+              <div class="nav-hit-nav">
+                <button
+                  type="button"
+                  class="nav-clear-btn"
+                  title="上一处 (Shift+Enter)"
+                  @click="jumpToSearchMatch(-1)"
+                >
+                  ↑
+                </button>
+                <button
+                  type="button"
+                  class="nav-clear-btn"
+                  title="下一处 (Enter)"
+                  @click="jumpToSearchMatch(1)"
+                >
+                  ↓
+                </button>
+              </div>
+            </div>
             <ul class="nav-hit-list">
-              <li v-for="b in visibleNavSearchMatches" :key="b.id" class="nav-hit-item">
-                <div class="nav-hit-main" @click="scrollToBlock(b.id)">
+              <li
+                v-for="(b, hitIdx) in visibleNavSearchMatches"
+                :key="b.id"
+                class="nav-hit-item"
+                :class="{ current: hitIdx === activeSearchIdx }"
+              >
+                <div class="nav-hit-main" @click="activeSearchIdx = hitIdx; scrollToBlock(b.id)">
                   <div class="nav-hit-tag">{{ blockLabel(b) }}</div>
                   <div class="nav-hit-snippet">
                     <template
@@ -1449,9 +2669,10 @@ defineExpose({
                 </div>
                 <button
                   v-if="isSafeEdit"
+                  type="button"
                   class="nav-hit-edit"
-                  title="定位并改字"
-                  @click="scrollToBlock(b.id, true)"
+                  title="定位并原位编辑"
+                  @click="activeSearchIdx = hitIdx; scrollToBlock(b.id, true)"
                 >
                   <Edit3 :size="12" />
                 </button>
@@ -1459,6 +2680,7 @@ defineExpose({
             </ul>
             <button
               v-if="navSearchMatches.length > visibleNavSearchMatches.length"
+              type="button"
               class="btn btn-outline btn-xs"
               style="margin: 8px; width: calc(100% - 16px)"
               @click="searchRenderLimit += 300"
@@ -1471,15 +2693,16 @@ defineExpose({
         <!-- Tab 3: Modified blocks -->
         <div v-else class="nav-content">
           <div v-if="changedUpdates.length === 0" class="nav-empty">
-            <p>暂无未保存的改字记录。在右侧阅读时单击任意段落即可直接改字。</p>
+            <p>暂无未保存的修改。在右侧页面直接点击段落即可编辑与调整格式。</p>
           </div>
           <ul v-else class="nav-mod-list">
             <li v-for="u in changedUpdates" :key="u.id" class="nav-mod-card">
               <div class="nav-mod-head">
-                <button class="nav-mod-jump" @click="scrollToBlock(u.id)">
+                <button type="button" class="nav-mod-jump" @click="scrollToBlock(u.id)">
                   {{ blockLabel(draftBlocks.find((b) => b.id === u.id)!) }}
                 </button>
                 <button
+                  type="button"
                   class="btn-reset"
                   title="还原此段"
                   @click="resetBlock(draftBlocks.find((b) => b.id === u.id)!)"
@@ -1500,131 +2723,84 @@ defineExpose({
 
       <!-- Right Main Reading / Editing Surface -->
       <div class="word-main-stage">
-        <!-- Integrated high-fidelity docx preview & inline edit surface -->
+        <!-- Focused Reading Floating Bar -->
+        <div v-if="viewMode === 'reading'" class="reading-float-bar no-print">
+          <button
+            type="button"
+            class="btn btn-outline btn-xs"
+            title="退出专注阅读模式 (Esc)"
+            @click="setViewMode('page')"
+          >
+            <Edit3 :size="12" />
+            <span>返回编辑</span>
+          </button>
+          <button
+            type="button"
+            class="btn btn-outline btn-xs"
+            :class="{ 'nav-active': navOpen }"
+            @click="navOpen = !navOpen"
+          >
+            <PanelLeft :size="12" />
+            <span>目录</span>
+          </button>
+          <button type="button" class="btn btn-outline btn-xs" @click="openNavSearch(false)">
+            <Search :size="12" />
+            <span>查找</span>
+          </button>
+          <div class="reading-dots">
+            <button
+              v-for="th in READING_THEMES"
+              :key="th.id"
+              type="button"
+              class="theme-dot"
+              :class="{ active: readingTheme === th.id }"
+              :style="{ background: th.dot }"
+              :title="th.label"
+              @click="readingTheme = th.id"
+            />
+          </div>
+          <button
+            type="button"
+            class="btn btn-outline btn-xs"
+            :class="{ 'nav-active': readingWide }"
+            @click="readingWide = !readingWide"
+          >
+            <Maximize2 :size="12" />
+            <span>{{ readingWide ? "标准页宽" : "宽屏阅读" }}</span>
+          </button>
+        </div>
+
+        <!-- Integrated high-fidelity docx preview & zero-overlay direct edit -->
         <div
-          v-show="hasPreview && (!isSafeEdit || viewMode === 'integrated')"
+          v-show="hasPreview && (!isSafeEdit || viewMode !== 'list')"
           ref="previewScrollEl"
           class="word-preview-scroll"
-          :class="{ 'print-suppressed': printUsesDraft }"
+          :class="[
+            `theme-${readingTheme}`,
+            {
+              'reading-mode': viewMode === 'reading',
+              'reading-wide': viewMode === 'reading' && readingWide,
+              'print-suppressed': printUsesDraft,
+            },
+          ]"
           @click="onPreviewClick"
           @contextmenu="onWordContextMenu"
           @scroll="onWorkspaceScroll"
+          @wheel="onPreviewWheel"
         >
           <div v-if="renderError" class="render-error no-print">
-            渲染预览失败：{{ renderError }}（仍可切换到“段落列表”查看与改字）
+            渲染预览失败：{{ renderError }}（可切换底部「段落列表」继续查看与改字）
           </div>
           <div class="docx-zoom-frame" :style="{ zoom: `${zoom}%` }">
             <div ref="previewHost"></div>
-          </div>
-
-          <!-- Seamless inline editor overlay positioned right over clicked paragraph -->
-          <div
-            v-if="inlineEdit && activeInlineBlock"
-            class="inline-edit-overlay no-print"
-            :style="{
-              top: `${inlineEdit.top - 2}px`,
-              left: `${inlineEdit.left - 4}px`,
-              width: `${inlineEdit.width + 8}px`,
-            }"
-            @click.stop
-          >
-            <div class="inline-edit-bar">
-              <span class="inline-edit-label">{{ blockLabel(activeInlineBlock) }}</span>
-              <div class="inline-edit-actions">
-                <select
-                  class="inline-font-select"
-                  :value="blockStyleOverrides[activeInlineBlock.id]?.font_family || ''"
-                  aria-label="段落字体"
-                  title="修改本段字体"
-                  @mousedown.stop
-                  @change="
-                    setBlockFontOverride(activeInlineBlock.id, {
-                      font_family: ($event.target as HTMLSelectElement).value || undefined,
-                    })
-                  "
-                >
-                  <option value="">原字体</option>
-                  <optgroup label="常用办公字体">
-                    <option v-for="f in pinnedFonts" :key="`wp-${f.family}`" :value="f.family">
-                      {{ f.label }}
-                    </option>
-                  </optgroup>
-                  <optgroup v-if="installedFonts.length > 0" label="本机已安装字体">
-                    <option v-for="f in installedFonts" :key="`ws-${f.family}`" :value="f.family">
-                      {{ f.label }}
-                    </option>
-                  </optgroup>
-                </select>
-                <select
-                  class="inline-size-select"
-                  :value="blockStyleOverrides[activeInlineBlock.id]?.font_size || ''"
-                  aria-label="段落字号"
-                  title="修改本段字号 (pt)"
-                  @mousedown.stop
-                  @change="
-                    setBlockFontOverride(activeInlineBlock.id, {
-                      font_size: ($event.target as HTMLSelectElement).value
-                        ? Number(($event.target as HTMLSelectElement).value)
-                        : undefined,
-                    })
-                  "
-                >
-                  <option value="">原字号</option>
-                  <option v-for="sz in WORD_FONT_SIZES" :key="`wsz-${sz}`" :value="sz">
-                    {{ sz }}pt
-                  </option>
-                </select>
-                <button
-                  v-if="isBlockModified(activeInlineBlock)"
-                  class="inline-bar-btn"
-                  title="还原为原文"
-                  @click="resetBlock(activeInlineBlock)"
-                >
-                  <RotateCcw :size="11" />还原
-                </button>
-                <button
-                  class="inline-bar-btn"
-                  title="取消本次改字 (Esc)"
-                  @click="cancelInlineEdit"
-                >
-                  取消
-                </button>
-                <button
-                  class="inline-bar-btn primary"
-                  title="完成本段改字 (Ctrl+Enter)"
-                  @click="commitInlineEdit"
-                >
-                  <Check :size="11" />完成
-                </button>
-              </div>
-            </div>
-            <textarea
-              ref="inlineTextareaEl"
-              class="inline-edit-textarea"
-              :value="activeInlineBlock.text"
-              :style="{
-                minHeight: `${inlineEdit.minHeight}px`,
-                fontSize: inlineEdit.fontSize,
-                fontWeight: inlineEdit.fontWeight,
-                fontStyle: inlineEdit.fontStyle,
-                fontFamily: inlineEdit.fontFamily,
-                lineHeight: inlineEdit.lineHeight,
-                color: inlineEdit.color,
-                textAlign: inlineEdit.textAlign as any,
-              }"
-              placeholder="（空段落）"
-              @input="onInlineInput"
-              @blur="onInlineTextareaBlur"
-              @keydown="onInlineKeydown"
-            />
           </div>
         </div>
 
         <!-- Print surface for unsaved unmapped changes / freeform docs -->
         <div v-if="printUsesDraft || !isSafeEdit" class="word-draft-print print-only" aria-hidden="true">
           <template v-for="b in draftBlocks" :key="`print-${b.id}`">
-            <h1 v-if="isHeading(b) && b.text.trim()">{{ b.text }}</h1>
-            <p v-else-if="b.text.trim()">{{ b.text }}</p>
+            <h1 v-if="isHeading(b) && b.text.trim()" :style="freeParagraphStyle(b)">{{ b.text }}</h1>
+            <p v-else-if="b.text.trim()" :style="freeParagraphStyle(b)">{{ b.text }}</p>
           </template>
         </div>
 
@@ -1659,6 +2835,7 @@ defineExpose({
                 </span>
                 <button
                   v-if="isBlockModified(b)"
+                  type="button"
                   class="btn-reset"
                   title="还原为原文"
                   @click="resetBlock(b)"
@@ -1682,6 +2859,7 @@ defineExpose({
             </div>
             <button
               v-if="filteredBlocks.length > visibleBlocks.length"
+              type="button"
               class="btn btn-outline"
               @click="blockRenderLimit += 500"
             >
@@ -1690,107 +2868,184 @@ defineExpose({
           </div>
         </div>
 
-        <!-- Freeform paper editor (for new_doc & .doc zero-dependency fallback) -->
+        <!-- Freeform paper editor (continuous Word-like A4 sheet without row clutter) -->
         <div
           v-if="!isSafeEdit"
           ref="freeScrollEl"
           class="word-preview-scroll print-suppressed"
+          :class="[
+            `theme-${readingTheme}`,
+            {
+              'reading-mode': viewMode === 'reading',
+              'reading-wide': viewMode === 'reading' && readingWide,
+            },
+          ]"
+          @click="colorMenuOpen = false"
           @contextmenu="onWordContextMenu"
           @scroll="onWorkspaceScroll"
+          @wheel="onPreviewWheel"
         >
-          <div class="word-paper-editor">
-            <div
-              v-for="(b, idx) in visibleFreeBlocks"
-              :key="b.id"
-              :ref="(el) => setFreeRowRef(b.id, el)"
-              class="paper-block-row"
-              :class="{ 'docx-para-flash': flashedBlockId === b.id }"
-            >
-              <textarea
-                v-model="b.text"
-                class="paper-textarea"
-                :class="{ heading: isHeading(b) }"
-                :style="{
-                  fontFamily: blockStyleOverrides[b.id]?.font_family
-                    ? fontFamilyToCss(blockStyleOverrides[b.id].font_family)
-                    : undefined,
-                  fontSize: blockStyleOverrides[b.id]?.font_size
-                    ? `${blockStyleOverrides[b.id].font_size}pt`
-                    : undefined,
+          <div class="docx-zoom-frame" :style="{ zoom: `${zoom}%` }">
+            <div class="word-paper-editor">
+              <div
+                v-for="(b, idx) in visibleFreeBlocks"
+                :key="b.id"
+                :ref="(el) => setFreeRowRef(b.id, el)"
+                class="paper-block-row"
+                :class="{
+                  active: activeBlockId === b.id && viewMode !== 'reading',
+                  'docx-para-flash': flashedBlockId === b.id,
                 }"
-                :rows="Math.max(1, Math.ceil((b.text.length + 1) / (isHeading(b) ? 28 : 44)))"
-                :placeholder="isHeading(b) ? '输入标题...' : '输入正文内容...'"
-                @input="onBlockInput(b)"
-              ></textarea>
-              <div class="paper-block-tools no-print">
-                <select
-                  class="free-font-select"
-                  :value="blockStyleOverrides[b.id]?.font_family || ''"
-                  aria-label="段落字体"
-                  title="设置本段字体"
-                  @change="
-                    setBlockFontOverride(b.id, {
-                      font_family: ($event.target as HTMLSelectElement).value || undefined,
-                    })
+              >
+                <textarea
+                  :value="b.text"
+                  class="paper-textarea"
+                  :class="[
+                    getHeadingLevel(b) === 1
+                      ? 'heading-1'
+                      : getHeadingLevel(b) === 2
+                        ? 'heading-2'
+                        : getHeadingLevel(b) === 3
+                          ? 'heading-3'
+                          : '',
+                  ]"
+                  :style="freeParagraphStyle(b)"
+                  :readonly="viewMode === 'reading'"
+                  :rows="1"
+                  :placeholder="
+                    idx === 0 && draftBlocks.length === 1
+                      ? '在此输入正文或标题（按 Enter 换段，Backspace 合并上段）...'
+                      : getHeadingLevel(b)
+                        ? '输入标题...'
+                        : ''
                   "
-                >
-                  <option value="">默认字体</option>
-                  <optgroup label="常用办公字体">
-                    <option v-for="f in pinnedFonts" :key="`fp-${f.family}`" :value="f.family">
-                      {{ f.label }}
-                    </option>
-                  </optgroup>
-                  <optgroup v-if="installedFonts.length > 0" label="本机已安装字体">
-                    <option v-for="f in installedFonts" :key="`fs-${f.family}`" :value="f.family">
-                      {{ f.label }}
-                    </option>
-                  </optgroup>
-                </select>
-                <select
-                  class="free-size-select"
-                  :value="blockStyleOverrides[b.id]?.font_size || ''"
-                  aria-label="段落字号"
-                  title="设置本段字号"
-                  @change="
-                    setBlockFontOverride(b.id, {
-                      font_size: ($event.target as HTMLSelectElement).value
-                        ? Number(($event.target as HTMLSelectElement).value)
-                        : undefined,
-                    })
-                  "
-                >
-                  <option value="">默认字号</option>
-                  <option v-for="sz in WORD_FONT_SIZES" :key="`fsz-${sz}`" :value="sz">
-                    {{ sz }}pt
-                  </option>
-                </select>
-                <button
-                  class="mini-tool"
-                  :title="isHeading(b) ? '转为正文' : '转为标题'"
-                  @click="toggleHeading(b)"
-                >
-                  {{ isHeading(b) ? "正文" : "标题" }}
-                </button>
-                <button
-                  class="mini-tool danger"
-                  title="删除此段"
-                  @click="removeFreeBlock(idx)"
-                >
-                  <Trash2 :size="12" />
-                </button>
+                  @focus="onFreeTextareaFocus(b)"
+                  @input="onFreeTextareaInput(b, $event)"
+                  @paste="onFreeTextareaPaste(b, idx, $event)"
+                  @keydown="onFreeTextareaKeydown(b, idx, $event)"
+                ></textarea>
               </div>
+              <button
+                v-if="draftBlocks.length > visibleFreeBlocks.length"
+                type="button"
+                class="add-paper-line no-print"
+                @click="blockRenderLimit += 500"
+              >
+                加载更多段落（已显示 {{ visibleFreeBlocks.length }} / {{ draftBlocks.length }}）
+              </button>
             </div>
-            <button
-              v-if="draftBlocks.length > visibleFreeBlocks.length"
-              class="add-paper-line no-print"
-              @click="blockRenderLimit += 500"
-            >
-              加载更多段落（已显示 {{ visibleFreeBlocks.length }} / {{ draftBlocks.length }}）
-            </button>
-            <button class="add-paper-line no-print" @click="addFreeBlock(false)">
-              <Plus :size="14" /> 添加新段落
-            </button>
           </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Bottom Word / WPS View & Zoom Bar -->
+    <div class="word-bottom-bar no-print">
+      <div class="bottom-left">
+        <span class="bottom-stat">{{ activeBlockPositionText }}</span>
+        <span class="bottom-sep">·</span>
+        <span class="bottom-stat">{{ totalChars }} 字</span>
+        <template v-if="isSafeEdit && changedUpdates.length > 0">
+          <span class="bottom-sep">·</span>
+          <span class="bottom-stat modified">未保存 {{ changedUpdates.length }} 处</span>
+        </template>
+      </div>
+
+      <div class="bottom-right">
+        <div class="reading-dots" title="阅读背景纸色">
+          <button
+            v-for="th in READING_THEMES"
+            :key="`b-${th.id}`"
+            type="button"
+            class="theme-dot"
+            :class="{ active: readingTheme === th.id }"
+            :style="{ background: th.dot }"
+            :title="th.label"
+            @click="readingTheme = th.id"
+          />
+        </div>
+
+        <div class="view-switch-group" role="group" aria-label="文档视图模式">
+          <button
+            v-if="!isSafeEdit || hasPreview"
+            type="button"
+            class="view-pill"
+            :class="{ active: viewMode === 'page' }"
+            title="页面编辑视图"
+            @click="setViewMode('page')"
+          >
+            <FileText :size="12" />
+            <span>页面</span>
+          </button>
+          <button
+            v-if="!isSafeEdit || hasPreview"
+            type="button"
+            class="view-pill"
+            :class="{ active: viewMode === 'reading' }"
+            title="专注阅读模式 (Esc 退出)"
+            @click="setViewMode('reading')"
+          >
+            <BookOpen :size="12" />
+            <span>阅读</span>
+          </button>
+          <button
+            v-if="isSafeEdit"
+            type="button"
+            class="view-pill"
+            :class="{ active: viewMode === 'list' }"
+            title="纯段落列表模式"
+            @click="setViewMode('list')"
+          >
+            <ListTree :size="12" />
+            <span>列表</span>
+          </button>
+        </div>
+
+        <button
+          v-if="viewMode !== 'list'"
+          type="button"
+          class="view-pill"
+          title="适合页面宽度"
+          @click="fitPageWidth"
+        >
+          <Maximize2 :size="11" />
+          <span>适合页宽</span>
+        </button>
+
+        <div v-if="viewMode !== 'list'" class="zoom-slider-wrap">
+          <button
+            type="button"
+            class="zoom-step-btn"
+            title="缩小 10%"
+            @click="zoom = Math.max(50, zoom - 10)"
+          >
+            <Minus :size="12" />
+          </button>
+          <input
+            v-model.number="zoom"
+            type="range"
+            class="zoom-slider"
+            min="50"
+            max="200"
+            step="5"
+            aria-label="页面缩放百分比"
+          />
+          <button
+            type="button"
+            class="zoom-step-btn"
+            title="放大 10%"
+            @click="zoom = Math.min(200, zoom + 10)"
+          >
+            <Plus :size="12" />
+          </button>
+          <button
+            type="button"
+            class="zoom-pct-btn"
+            title="点击恢复 100%"
+            @click="zoom = 100"
+          >
+            {{ zoom }}%
+          </button>
         </div>
       </div>
     </div>
@@ -1811,14 +3066,16 @@ defineExpose({
   min-height: 0;
   display: flex;
   flex-direction: column;
+  outline: none;
 }
 
-.word-subbar {
+/* Unified Home Format Toolbar */
+.word-home-bar {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
-  padding: 6px 12px;
+  gap: 5px;
+  padding: 5px 12px;
   background: var(--bg-surface);
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
@@ -1850,37 +3107,155 @@ defineExpose({
   font-weight: 700;
 }
 
-.inline-tip-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 3px 9px;
-  border-radius: 999px;
-  background: var(--accent-word-soft);
-  color: var(--accent-word);
-  font-size: 11.5px;
-  font-weight: 500;
+.bar-divider {
+  width: 1px;
+  height: 18px;
+  background: var(--border);
+  margin: 0 2px;
 }
 
-.free-mode-label {
+.fmt-group {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  font-size: 12.5px;
-  font-weight: 600;
+  gap: 2px;
+}
+
+.fmt-group.disabled {
+  opacity: 0.55;
+}
+
+.fmt-select {
+  height: 25px;
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 12px;
+  outline: none;
+}
+
+.fmt-select:focus {
+  border-color: var(--accent-word);
+}
+
+.fmt-select:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.style-select {
+  width: 78px;
+}
+
+.font-select {
+  width: 118px;
+}
+
+.size-select {
+  width: 68px;
+}
+
+.fmt-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 26px;
+  height: 25px;
+  padding: 0 5px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.fmt-btn:hover:not(:disabled) {
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+}
+
+.fmt-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.fmt-btn.active {
+  background: var(--accent-word-soft);
+  border-color: #93c5fd;
   color: var(--accent-word);
+}
+
+.fmt-btn.text-step {
+  font-weight: 600;
+  font-size: 11.5px;
+}
+
+.color-picker-wrap {
+  position: relative;
+}
+
+.color-btn {
+  flex-direction: column;
+  gap: 1px;
+  padding: 2px 5px;
+}
+
+.color-indicator {
+  width: 14px;
+  height: 3px;
+  border-radius: 1px;
+}
+
+.word-color-pop {
+  position: absolute;
+  top: 30px;
+  left: 0;
+  z-index: 60;
+  padding: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-md);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.color-swatches {
+  display: grid;
+  grid-template-columns: repeat(5, 20px);
+  gap: 5px;
+}
+
+.color-swatch {
+  width: 20px;
+  height: 20px;
+  border: 1px solid rgba(15, 23, 42, 0.16);
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.color-swatch:hover {
+  transform: scale(1.1);
+}
+
+.color-reset-btn {
+  height: 24px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+}
+
+.color-reset-btn:hover {
+  background: var(--bg-surface);
+  color: var(--text-primary);
 }
 
 .spacer {
   flex: 1;
-}
-
-.zoom-label {
-  min-width: 40px;
-  text-align: center;
-  font-size: 12px;
-  color: var(--text-secondary);
-  font-family: var(--font-mono);
 }
 
 .block-search {
@@ -1899,7 +3274,7 @@ defineExpose({
   border: none;
   outline: none;
   background: transparent;
-  width: 155px;
+  width: 145px;
   font-size: 12px;
 }
 
@@ -1990,6 +3365,27 @@ defineExpose({
   line-height: 1.5;
 }
 
+.outline-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 0 10px 6px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 4px;
+}
+
+.outline-action-link {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  padding: 2px 4px;
+}
+
+.outline-action-link:hover {
+  color: var(--accent-word);
+}
+
 .outline-list,
 .nav-hit-list,
 .nav-mod-list {
@@ -2002,7 +3398,7 @@ defineExpose({
   width: 100%;
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   padding: 6px 10px;
   border: none;
   border-left: 2.5px solid transparent;
@@ -2030,6 +3426,27 @@ defineExpose({
   font-size: 10px;
 }
 
+.outline-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 3px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.outline-chevron:hover {
+  background: rgba(15, 23, 42, 0.08);
+  color: var(--text-primary);
+}
+
+.outline-chevron-spacer {
+  width: 16px;
+  flex-shrink: 0;
+}
+
 .outline-lvl {
   font-size: 10px;
   font-family: var(--font-mono);
@@ -2044,10 +3461,10 @@ defineExpose({
 }
 
 .nav-search-box {
-  margin: 4px 10px 8px;
+  margin: 4px 10px 6px;
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   height: 30px;
   padding: 0 8px;
   border: 1px solid var(--border-strong);
@@ -2075,14 +3492,42 @@ defineExpose({
   border: none;
   background: transparent;
   color: var(--text-muted);
-  padding: 2px;
+  padding: 2px 4px;
+  border-radius: 3px;
   display: inline-flex;
+  align-items: center;
+  font-size: 12px;
 }
 
-.nav-search-meta {
+.nav-clear-btn:hover,
+.nav-clear-btn.active {
+  color: var(--accent-word);
+  background: var(--accent-word-soft);
+}
+
+.nav-replace-box {
+  margin-bottom: 6px;
+}
+
+.nav-replace-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+  padding: 0 10px 4px;
+}
+
+.nav-search-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   padding: 2px 12px 6px;
   font-size: 11px;
   color: var(--text-muted);
+}
+
+.nav-hit-nav {
+  display: inline-flex;
+  gap: 2px;
 }
 
 .nav-hit-item {
@@ -2094,8 +3539,13 @@ defineExpose({
   transition: background 120ms ease;
 }
 
-.nav-hit-item:hover {
+.nav-hit-item:hover,
+.nav-hit-item.current {
   background: var(--bg-subtle);
+}
+
+.nav-hit-item.current {
+  border-left: 2.5px solid var(--accent-word);
 }
 
 .nav-hit-main {
@@ -2148,8 +3598,8 @@ defineExpose({
 
 .nav-mod-card {
   padding: 8px;
-  border: 1px solid #fde68a;
-  background: #fffdf5;
+  border: 1px solid #bfdbfe;
+  background: #f8fbff;
   border-radius: var(--radius-sm);
   display: flex;
   flex-direction: column;
@@ -2195,6 +3645,7 @@ defineExpose({
 
 /* Main Stage */
 .word-main-stage {
+  position: relative;
   flex: 1;
   min-width: 0;
   min-height: 0;
@@ -2202,13 +3653,70 @@ defineExpose({
   flex-direction: column;
 }
 
+.reading-float-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 6px 12px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
 .word-preview-scroll {
   position: relative;
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: 20px 16px 48px;
+  padding: 20px 18px 48px;
   background: #e9edf3;
+  transition: background-color 180ms ease;
+}
+
+.word-preview-scroll.theme-warm {
+  background: #dfd6c3;
+}
+
+.word-preview-scroll.theme-green {
+  background: #c7d9c7;
+}
+
+.word-preview-scroll.theme-dark {
+  background: #0f172a;
+}
+
+.word-preview-scroll.theme-warm :deep(.docx-wrapper > section.docx),
+.word-preview-scroll.theme-warm .word-paper-editor {
+  background: #fbf6e9;
+}
+
+.word-preview-scroll.theme-green :deep(.docx-wrapper > section.docx),
+.word-preview-scroll.theme-green .word-paper-editor {
+  background: #eaf4ea;
+}
+
+.word-preview-scroll.theme-dark :deep(.docx-wrapper > section.docx),
+.word-preview-scroll.theme-dark .word-paper-editor {
+  background: #1e293b;
+  color: #e2e8f0;
+}
+
+.word-preview-scroll.theme-dark .paper-textarea {
+  color: #e2e8f0;
+}
+
+.word-preview-scroll.theme-dark :deep(section.docx p),
+.word-preview-scroll.theme-dark :deep(section.docx span) {
+  color: #e2e8f0;
+}
+
+.word-preview-scroll.reading-wide .word-paper-editor {
+  max-width: 980px;
+}
+
+.word-preview-scroll.reading-wide :deep(.docx-wrapper > section.docx) {
+  max-width: none;
 }
 
 .docx-zoom-frame {
@@ -2259,27 +3767,33 @@ defineExpose({
   background: #ffffff;
 }
 
-/* Interactive inline-editable paragraphs inside docx-preview */
-.word-preview-scroll :deep(.docx-editable-para) {
+/* Zero-overlay direct paper editing inside docx-preview */
+.word-preview-scroll:not(.reading-mode) :deep(.docx-editable-para) {
   cursor: text;
-  border-radius: 3px;
+  border-radius: 2px;
   transition: outline-color 120ms ease, background-color 120ms ease;
 }
 
-.word-preview-scroll :deep(.docx-editable-para:hover) {
-  outline: 1px dashed rgba(29, 78, 216, 0.45);
+.word-preview-scroll:not(.reading-mode) :deep(.docx-editable-para:hover) {
+  outline: 1px dashed rgba(37, 99, 235, 0.35);
   outline-offset: 2px;
-  background: rgba(239, 246, 255, 0.35);
 }
 
 .word-preview-scroll :deep(.docx-para-modified) {
-  border-left: 3px solid #f59e0b !important;
-  padding-left: 5px;
-  background: rgba(255, 251, 235, 0.55);
+  border-left: 2.5px solid #2563eb !important;
+  padding-left: 6px;
 }
 
 .word-preview-scroll :deep(.docx-para-editing) {
-  opacity: 0.15;
+  outline: 1.5px solid rgba(37, 99, 235, 0.65) !important;
+  outline-offset: 3px;
+  background: rgba(239, 246, 255, 0.25);
+  caret-color: #1d4ed8;
+}
+
+.word-preview-scroll :deep([contenteditable="plaintext-only"]:focus),
+.word-preview-scroll :deep([contenteditable="true"]:focus) {
+  outline: none;
 }
 
 .word-preview-scroll :deep(.docx-para-flash),
@@ -2295,121 +3809,6 @@ defineExpose({
   100% {
     box-shadow: 0 0 0 0 rgba(29, 78, 216, 0);
   }
-}
-
-/* Seamless inline edit overlay */
-.inline-edit-overlay {
-  position: absolute;
-  z-index: 30;
-  background: #ffffff;
-  border: 1.5px solid var(--accent-word);
-  border-radius: 5px;
-  box-shadow: 0 6px 22px rgba(15, 23, 42, 0.18);
-  padding: 2px 4px;
-}
-
-.inline-edit-bar {
-  position: absolute;
-  left: -1px;
-  top: -28px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 3px 7px;
-  border-radius: 5px;
-  background: #1e293b;
-  color: #f8fafc;
-  font-size: 11px;
-  white-space: nowrap;
-  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.2);
-}
-
-.inline-edit-label {
-  color: #93c5fd;
-  font-weight: 600;
-}
-
-.inline-edit-actions {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.inline-bar-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  height: 20px;
-  padding: 0 7px;
-  border: none;
-  border-radius: 3px;
-  background: rgba(255, 255, 255, 0.14);
-  color: #f8fafc;
-  font-size: 11px;
-}
-
-.inline-bar-btn:hover {
-  background: rgba(255, 255, 255, 0.24);
-}
-
-.inline-bar-btn.primary {
-  background: var(--accent-word);
-  color: #ffffff;
-  font-weight: 600;
-}
-
-.inline-bar-btn.primary:hover {
-  background: var(--accent-primary-hover);
-}
-
-.inline-font-select,
-.inline-size-select {
-  height: 21px;
-  padding: 0 4px;
-  border-radius: 3px;
-  border: 1px solid rgba(255, 255, 255, 0.25);
-  background: rgba(15, 23, 42, 0.45);
-  color: #ffffff;
-  font-size: 11px;
-  outline: none;
-}
-
-.inline-font-select {
-  max-width: 108px;
-}
-
-.inline-font-select option,
-.inline-font-select optgroup,
-.inline-size-select option {
-  color: #0f172a;
-  background: #ffffff;
-}
-
-.free-font-select,
-.free-size-select {
-  height: 22px;
-  padding: 0 4px;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  background: var(--bg-surface);
-  color: var(--text-secondary);
-  font-size: 11px;
-}
-
-.free-font-select {
-  max-width: 96px;
-}
-
-.inline-edit-textarea {
-  width: 100%;
-  border: none;
-  outline: none;
-  resize: none;
-  padding: 0;
-  margin: 0;
-  background: transparent;
-  overflow: hidden;
-  display: block;
 }
 
 .render-error {
@@ -2458,8 +3857,8 @@ defineExpose({
 }
 
 .block-card.modified {
-  border-color: #f59e0b;
-  background: #fffdf5;
+  border-color: #2563eb;
+  background: #f8fbff;
 }
 
 .block-card.empty {
@@ -2526,78 +3925,63 @@ defineExpose({
   color: var(--text-muted);
 }
 
-/* Paper editor */
+/* Pure A4 Freeform Paper Editor */
 .word-paper-editor {
-  max-width: 794px;
-  min-height: 1000px;
+  width: 794px;
+  min-height: 1060px;
   margin: 0 auto;
   background: #ffffff;
   box-shadow: var(--shadow-paper);
-  padding: 58px 66px;
+  padding: 64px 72px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 4px;
 }
 
 .paper-block-row {
   position: relative;
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
+  border-left: 2px solid transparent;
+  padding-left: 4px;
+  border-radius: 2px;
+}
+
+.paper-block-row.active {
+  border-left-color: rgba(37, 99, 235, 0.45);
 }
 
 .paper-textarea {
-  flex: 1;
-  border: 1px solid transparent;
-  border-radius: 4px;
-  padding: 4px 6px;
+  width: 100%;
+  border: none;
+  padding: 2px 4px;
   background: transparent;
   resize: none;
-  font-size: 14px;
+  overflow: hidden;
+  font-size: 11pt;
   line-height: 1.75;
   color: #0f172a;
   outline: none;
+  display: block;
 }
 
-.paper-textarea.heading {
-  font-size: 21px;
+.paper-textarea.heading-1 {
+  font-size: 16pt;
   font-weight: 700;
   line-height: 1.4;
   margin-top: 8px;
 }
 
-.paper-textarea:focus {
-  border-color: #bfdbfe;
-  background: #f8fbff;
+.paper-textarea.heading-2 {
+  font-size: 14pt;
+  font-weight: 700;
+  line-height: 1.45;
+  margin-top: 6px;
 }
 
-.paper-block-tools {
-  display: flex;
-  align-items: center;
-  gap: 3px;
-  opacity: 0;
-  transition: opacity var(--transition-fast);
-  padding-top: 4px;
-}
-
-.paper-block-row:hover .paper-block-tools,
-.paper-block-row:focus-within .paper-block-tools {
-  opacity: 1;
-}
-
-.mini-tool {
-  height: 22px;
-  padding: 0 6px;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  background: var(--bg-surface);
-  color: var(--text-secondary);
-  font-size: 11px;
-}
-
-.mini-tool.danger:hover {
-  color: var(--accent-danger);
-  border-color: #fecaca;
+.paper-textarea.heading-3 {
+  font-size: 12pt;
+  font-weight: 700;
+  line-height: 1.5;
+  margin-top: 4px;
 }
 
 .add-paper-line {
@@ -2614,10 +3998,133 @@ defineExpose({
   font-size: 12.5px;
 }
 
-.add-paper-line:hover {
-  border-color: var(--accent-word);
+/* Bottom Word / WPS View & Zoom Bar */
+.word-bottom-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 4px 12px;
+  background: var(--bg-subtle);
+  border-top: 1px solid var(--border);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.bottom-left,
+.bottom-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.bottom-sep {
+  color: var(--border-strong);
+}
+
+.bottom-stat.modified {
   color: var(--accent-word);
-  background: var(--accent-word-soft);
+  font-weight: 600;
+}
+
+.reading-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.theme-dot {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 1px solid rgba(15, 23, 42, 0.25);
+  cursor: pointer;
+}
+
+.theme-dot.active {
+  outline: 2px solid var(--accent-word);
+  outline-offset: 1px;
+}
+
+.view-switch-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  background: rgba(15, 23, 42, 0.05);
+  padding: 2px;
+  border-radius: 5px;
+}
+
+.view-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+}
+
+.view-pill:hover {
+  color: var(--text-primary);
+}
+
+.view-pill.active {
+  background: var(--bg-surface);
+  color: var(--accent-word);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+.zoom-slider-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.zoom-step-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.zoom-step-btn:hover {
+  background: rgba(15, 23, 42, 0.08);
+  color: var(--text-primary);
+}
+
+.zoom-slider {
+  width: 78px;
+  accent-color: var(--accent-word);
+  cursor: pointer;
+}
+
+.zoom-pct-btn {
+  min-width: 40px;
+  height: 22px;
+  padding: 0 4px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.zoom-pct-btn:hover {
+  background: rgba(15, 23, 42, 0.08);
+  color: var(--text-primary);
 }
 
 @media (max-width: 780px) {

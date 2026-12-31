@@ -546,11 +546,34 @@ fn parse_blocks_from_document_xml_with_styles(
     Ok(ParsedBlocks { blocks, warnings })
 }
 
+fn normalize_hex_rgb(raw: &str) -> Result<String, String> {
+    let hex = raw.trim().trim_start_matches('#');
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("文字颜色格式应为 #RRGGBB".to_string());
+    }
+    Ok(hex.to_ascii_uppercase())
+}
+
+fn normalize_ooxml_align(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "left" => Ok("left"),
+        "center" => Ok("center"),
+        "right" => Ok("right"),
+        "justify" | "both" => Ok("both"),
+        _ => Err("不支持的段落对齐方式".to_string()),
+    }
+}
+
 #[derive(Clone, Debug)]
 struct PatchTextData {
     text: String,
     font_family: Option<String>,
     font_size: Option<f64>,
+    bold: Option<bool>,
+    italic: Option<bool>,
+    underline: Option<bool>,
+    color: Option<String>,
+    align: Option<&'static str>,
 }
 
 struct PatchParaFrame {
@@ -559,6 +582,10 @@ struct PatchParaFrame {
     patch: Option<PatchTextData>,
     written: bool,
     first_text_rpr: Option<Vec<Event<'static>>>,
+    has_ppr: bool,
+    ppr_depth: usize,
+    jc_skip_depth: usize,
+    ppr_written_align: bool,
 }
 
 struct RunCapture {
@@ -575,10 +602,15 @@ struct RunCapture {
 fn write_rpr_with_overrides(
     writer: &mut Writer<Cursor<Vec<u8>>>,
     rpr: &Option<Vec<Event<'static>>>,
-    font_family: Option<&str>,
-    font_size: Option<f64>,
+    patch: &PatchTextData,
 ) -> Result<(), String> {
-    if font_family.is_none() && font_size.is_none() {
+    let has_any = patch.font_family.is_some()
+        || patch.font_size.is_some()
+        || patch.bold.is_some()
+        || patch.italic.is_some()
+        || patch.underline.is_some()
+        || patch.color.is_some();
+    if !has_any {
         if let Some(evs) = rpr {
             for ev in evs {
                 writer.write_event(ev.clone()).map_err(|e| e.to_string())?;
@@ -602,10 +634,22 @@ fn write_rpr_with_overrides(
                 };
                 let should_strip = matches!(
                     local.as_deref(),
-                    Some(b"rFonts") if font_family.is_some()
+                    Some(b"rFonts") if patch.font_family.is_some()
                 ) || matches!(
                     local.as_deref(),
-                    Some(b"sz" | b"szCs") if font_size.is_some()
+                    Some(b"b" | b"bCs") if patch.bold.is_some()
+                ) || matches!(
+                    local.as_deref(),
+                    Some(b"i" | b"iCs") if patch.italic.is_some()
+                ) || matches!(
+                    local.as_deref(),
+                    Some(b"u") if patch.underline.is_some()
+                ) || matches!(
+                    local.as_deref(),
+                    Some(b"color") if patch.color.is_some()
+                ) || matches!(
+                    local.as_deref(),
+                    Some(b"sz" | b"szCs") if patch.font_size.is_some()
                 );
                 match ev {
                     Event::Start(_) => {
@@ -637,14 +681,37 @@ fn write_rpr_with_overrides(
         }
     }
 
-    if let Some(fname) = font_family {
+    if let Some(fname) = patch.font_family.as_deref() {
         let mut rf = BytesStart::new("w:rFonts");
         rf.push_attribute(("w:ascii", fname));
         rf.push_attribute(("w:eastAsia", fname));
         rf.push_attribute(("w:hAnsi", fname));
         writer.write_event(Event::Empty(rf)).map_err(|e| e.to_string())?;
     }
-    if let Some(pt) = font_size {
+    if let Some(bold) = patch.bold {
+        for tag in ["w:b", "w:bCs"] {
+            let mut el = BytesStart::new(tag);
+            if !bold {
+                el.push_attribute(("w:val", "0"));
+            }
+            writer.write_event(Event::Empty(el)).map_err(|e| e.to_string())?;
+        }
+    }
+    if let Some(italic) = patch.italic {
+        for tag in ["w:i", "w:iCs"] {
+            let mut el = BytesStart::new(tag);
+            if !italic {
+                el.push_attribute(("w:val", "0"));
+            }
+            writer.write_event(Event::Empty(el)).map_err(|e| e.to_string())?;
+        }
+    }
+    if let Some(color) = patch.color.as_deref() {
+        let mut c = BytesStart::new("w:color");
+        c.push_attribute(("w:val", color));
+        writer.write_event(Event::Empty(c)).map_err(|e| e.to_string())?;
+    }
+    if let Some(pt) = patch.font_size {
         let half_pt = ((pt * 2.0).round() as u32).clamp(12, 192).to_string();
         let mut sz = BytesStart::new("w:sz");
         sz.push_attribute(("w:val", half_pt.as_str()));
@@ -653,10 +720,41 @@ fn write_rpr_with_overrides(
         sz_cs.push_attribute(("w:val", half_pt.as_str()));
         writer.write_event(Event::Empty(sz_cs)).map_err(|e| e.to_string())?;
     }
+    if let Some(underline) = patch.underline {
+        let mut u = BytesStart::new("w:u");
+        u.push_attribute(("w:val", if underline { "single" } else { "none" }));
+        writer.write_event(Event::Empty(u)).map_err(|e| e.to_string())?;
+    }
 
     writer
         .write_event(Event::End(BytesEnd::new("w:rPr")))
         .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn write_jc_element(writer: &mut Writer<Cursor<Vec<u8>>>, jc: &str) -> Result<(), String> {
+    let mut el = BytesStart::new("w:jc");
+    el.push_attribute(("w:val", jc));
+    writer.write_event(Event::Empty(el)).map_err(|e| e.to_string())
+}
+
+fn ensure_ppr_align_before_child(
+    writer: &mut Writer<Cursor<Vec<u8>>>,
+    frame: &mut PatchParaFrame,
+) -> Result<(), String> {
+    if !frame.has_ppr && !frame.ppr_written_align {
+        if let Some(jc) = frame.patch.as_ref().and_then(|p| p.align) {
+            writer
+                .write_event(Event::Start(BytesStart::new("w:pPr")))
+                .map_err(|e| e.to_string())?;
+            write_jc_element(writer, jc)?;
+            writer
+                .write_event(Event::End(BytesEnd::new("w:pPr")))
+                .map_err(|e| e.to_string())?;
+            frame.has_ppr = true;
+            frame.ppr_written_align = true;
+        }
+    }
     Ok(())
 }
 
@@ -668,12 +766,7 @@ fn write_new_text_run(
     writer
         .write_event(Event::Start(BytesStart::new("w:r")))
         .map_err(|e| e.to_string())?;
-    write_rpr_with_overrides(
-        writer,
-        rpr,
-        patch.font_family.as_deref(),
-        patch.font_size,
-    )?;
+    write_rpr_with_overrides(writer, rpr, patch)?;
     let mut first = true;
     for line in patch.text.split('\n') {
         if !first {
@@ -847,12 +940,55 @@ fn patch_document_xml_bytes(
                         patch: updates.get(&next_id).cloned(),
                         written: false,
                         first_text_rpr: None,
+                        has_ppr: false,
+                        ppr_depth: 0,
+                        jc_skip_depth: 0,
+                        ppr_written_align: false,
                     });
                     next_id += 1;
+                    writer.write_event(Event::Start(e)).map_err(|e| e.to_string())?;
+                } else if para_stack
+                    .last()
+                    .map(|f| f.ppr_depth > 0)
+                    .unwrap_or(false)
+                {
+                    let frame = para_stack.last_mut().expect("frame checked");
+                    if frame.jc_skip_depth > 0 {
+                        frame.jc_skip_depth += 1;
+                    } else if frame.ppr_depth == 1
+                        && is_word_elem(&e.name(), b"jc")
+                        && frame.patch.as_ref().and_then(|p| p.align).is_some()
+                    {
+                        frame.jc_skip_depth = 1;
+                    } else {
+                        if frame.ppr_depth == 1
+                            && matches!(local.as_ref(), b"rPr" | b"sectPr")
+                            && !frame.ppr_written_align
+                        {
+                            if let Some(jc) = frame.patch.as_ref().and_then(|p| p.align) {
+                                write_jc_element(&mut writer, jc)?;
+                                frame.ppr_written_align = true;
+                            }
+                        }
+                        frame.ppr_depth += 1;
+                        writer.write_event(Event::Start(e)).map_err(|e| e.to_string())?;
+                    }
+                } else if is_word_elem(&e.name(), b"pPr")
+                    && para_stack
+                        .last()
+                        .map(|f| f.patch.is_some() && !f.has_ppr)
+                        .unwrap_or(false)
+                {
+                    let frame = para_stack.last_mut().expect("frame checked");
+                    frame.has_ppr = true;
+                    frame.ppr_depth = 1;
                     writer.write_event(Event::Start(e)).map_err(|e| e.to_string())?;
                 } else if is_word_elem(&e.name(), b"r")
                     && para_stack.last().map(|f| f.patch.is_some()).unwrap_or(false)
                 {
+                    if let Some(frame) = para_stack.last_mut() {
+                        ensure_ppr_align_before_child(&mut writer, frame)?;
+                    }
                     capture = Some(RunCapture {
                         depth: 1,
                         start: e.into_owned(),
@@ -864,6 +1000,11 @@ fn patch_document_xml_bytes(
                         media_depth: 0,
                     });
                 } else {
+                    if let Some(frame) = para_stack.last_mut() {
+                        if frame.patch.is_some() {
+                            ensure_ppr_align_before_child(&mut writer, frame)?;
+                        }
+                    }
                     writer.write_event(Event::Start(e)).map_err(|e| e.to_string())?;
                 }
             }
@@ -882,6 +1023,51 @@ fn patch_document_xml_bytes(
                         cap.captured_rpr.push(Event::Empty(e.clone().into_owned()));
                     }
                     cap.events.push(Event::Empty(e.into_owned()));
+                } else if para_stack
+                    .last()
+                    .map(|f| f.ppr_depth > 0)
+                    .unwrap_or(false)
+                {
+                    let frame = para_stack.last_mut().expect("frame checked");
+                    if frame.jc_skip_depth > 0 {
+                        // skip child empty inside stripped <w:jc>
+                    } else if frame.ppr_depth == 1
+                        && is_word_elem(&e.name(), b"jc")
+                        && frame.patch.as_ref().and_then(|p| p.align).is_some()
+                    {
+                        // strip existing <w:jc/>; will emit new one
+                    } else {
+                        if frame.ppr_depth == 1
+                            && matches!(local.as_ref(), b"rPr" | b"sectPr")
+                            && !frame.ppr_written_align
+                        {
+                            if let Some(jc) = frame.patch.as_ref().and_then(|p| p.align) {
+                                write_jc_element(&mut writer, jc)?;
+                                frame.ppr_written_align = true;
+                            }
+                        }
+                        writer.write_event(Event::Empty(e)).map_err(|e| e.to_string())?;
+                    }
+                } else if is_word_elem(&e.name(), b"pPr")
+                    && para_stack
+                        .last()
+                        .map(|f| f.patch.is_some() && !f.has_ppr)
+                        .unwrap_or(false)
+                {
+                    let frame = para_stack.last_mut().expect("frame checked");
+                    frame.has_ppr = true;
+                    if let Some(jc) = frame.patch.as_ref().and_then(|p| p.align) {
+                        writer
+                            .write_event(Event::Start(BytesStart::new("w:pPr")))
+                            .map_err(|e| e.to_string())?;
+                        write_jc_element(&mut writer, jc)?;
+                        writer
+                            .write_event(Event::End(BytesEnd::new("w:pPr")))
+                            .map_err(|e| e.to_string())?;
+                        frame.ppr_written_align = true;
+                    } else {
+                        writer.write_event(Event::Empty(e)).map_err(|e| e.to_string())?;
+                    }
                 } else if is_word_elem(&e.name(), b"p") {
                     // Empty paragraph: if it was edited, expand it.
                     let id = next_id;
@@ -890,6 +1076,15 @@ fn patch_document_xml_bytes(
                         writer
                             .write_event(Event::Start(BytesStart::new("w:p")))
                             .map_err(|e| e.to_string())?;
+                        if let Some(jc) = patch.align {
+                            writer
+                                .write_event(Event::Start(BytesStart::new("w:pPr")))
+                                .map_err(|e| e.to_string())?;
+                            write_jc_element(&mut writer, jc)?;
+                            writer
+                                .write_event(Event::End(BytesEnd::new("w:pPr")))
+                                .map_err(|e| e.to_string())?;
+                        }
                         write_new_text_run(&mut writer, patch, &None)?;
                         writer
                             .write_event(Event::End(BytesEnd::new("w:p")))
@@ -898,6 +1093,11 @@ fn patch_document_xml_bytes(
                         writer.write_event(Event::Empty(e)).map_err(|e| e.to_string())?;
                     }
                 } else {
+                    if let Some(frame) = para_stack.last_mut() {
+                        if frame.patch.is_some() {
+                            ensure_ppr_align_before_child(&mut writer, frame)?;
+                        }
+                    }
                     writer.write_event(Event::Empty(e)).map_err(|e| e.to_string())?;
                 }
             }
@@ -907,6 +1107,12 @@ fn patch_document_xml_bytes(
                         cap.captured_rpr.push(Event::Text(e.clone().into_owned()));
                     }
                     cap.events.push(Event::Text(e.into_owned()));
+                } else if para_stack
+                    .last()
+                    .map(|f| f.jc_skip_depth > 0)
+                    .unwrap_or(false)
+                {
+                    // skip text inside stripped <w:jc>
                 } else {
                     writer.write_event(Event::Text(e)).map_err(|e| e.to_string())?;
                 }
@@ -960,13 +1166,32 @@ fn patch_document_xml_bytes(
                     } else {
                         cap.events.push(Event::End(e.into_owned()));
                     }
+                } else if para_stack
+                    .last()
+                    .map(|f| f.ppr_depth > 0)
+                    .unwrap_or(false)
+                {
+                    let frame = para_stack.last_mut().expect("frame checked");
+                    if frame.jc_skip_depth > 0 {
+                        frame.jc_skip_depth -= 1;
+                    } else {
+                        if frame.ppr_depth == 1 && !frame.ppr_written_align {
+                            if let Some(jc) = frame.patch.as_ref().and_then(|p| p.align) {
+                                write_jc_element(&mut writer, jc)?;
+                                frame.ppr_written_align = true;
+                            }
+                        }
+                        frame.ppr_depth -= 1;
+                        writer.write_event(Event::End(e)).map_err(|e| e.to_string())?;
+                    }
                 } else if is_word_elem(&e.name(), b"p") {
-                    if let Some(frame) = para_stack.pop() {
-                        if let Some(patch) = &frame.patch {
+                    if let Some(mut frame) = para_stack.pop() {
+                        if let Some(patch) = frame.patch.clone() {
                             if !frame.written {
+                                ensure_ppr_align_before_child(&mut writer, &mut frame)?;
                                 write_new_text_run(
                                     &mut writer,
-                                    patch,
+                                    &patch,
                                     &frame.first_text_rpr,
                                 )?;
                             }
@@ -1798,6 +2023,14 @@ let font_size = match update.font_size {
     Some(_) => return Err("字号范围应在 6-96pt 之间".to_string()),
     None => None,
 };
+let color = match &update.color {
+    Some(c) if !c.trim().is_empty() => Some(normalize_hex_rgb(c)?),
+    _ => None,
+};
+let align = match &update.align {
+    Some(a) if !a.trim().is_empty() => Some(normalize_ooxml_align(a)?),
+    _ => None,
+};
 let (clean, removed) = sanitize_xml_text(&normalize_newlines(&update.text));
 removed_controls += removed;
 if update_map
@@ -1807,6 +2040,11 @@ if update_map
             text: clean,
             font_family,
             font_size,
+            bold: update.bold,
+            italic: update.italic,
+            underline: update.underline,
+            color,
+            align,
         },
     )
     .is_some()
@@ -2002,7 +2240,38 @@ let styles = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:color w:val="0F172A"/>
 </w:rPr>
 <w:pPr>
+<w:outlineLvl w:val="0"/>
 <w:spacing w:before="200" w:after="140"/>
+</w:pPr>
+</w:style>
+<w:style w:type="paragraph" w:styleId="Heading2">
+<w:name w:val="heading 2"/>
+<w:basedOn w:val="Normal"/>
+<w:rPr>
+<w:rFonts w:ascii="Microsoft YaHei" w:eastAsia="Microsoft YaHei" w:hAnsi="Microsoft YaHei"/>
+<w:b/>
+<w:sz w:val="28"/>
+<w:szCs w:val="28"/>
+<w:color w:val="0F172A"/>
+</w:rPr>
+<w:pPr>
+<w:outlineLvl w:val="1"/>
+<w:spacing w:before="160" w:after="100"/>
+</w:pPr>
+</w:style>
+<w:style w:type="paragraph" w:styleId="Heading3">
+<w:name w:val="heading 3"/>
+<w:basedOn w:val="Normal"/>
+<w:rPr>
+<w:rFonts w:ascii="Microsoft YaHei" w:eastAsia="Microsoft YaHei" w:hAnsi="Microsoft YaHei"/>
+<w:b/>
+<w:sz w:val="24"/>
+<w:szCs w:val="24"/>
+<w:color w:val="1E293B"/>
+</w:rPr>
+<w:pPr>
+<w:outlineLvl w:val="2"/>
+<w:spacing w:before="120" w:after="80"/>
 </w:pPr>
 </w:style>
 </w:styles>"#;
@@ -2017,10 +2286,24 @@ xml_escape(t)
 }
 }
 for block in blocks {
-let style_xml = if block.is_heading {
-r#"<w:pPr><w:pStyle w:val="Heading1"/></w:pPr>"#
-} else {
-""
+let h_lvl = block
+    .heading_level
+    .filter(|&lvl| (1..=3).contains(&lvl))
+    .or(if block.is_heading { Some(1) } else { None });
+let align_val = block
+    .align
+    .as_deref()
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .and_then(|s| normalize_ooxml_align(s).ok());
+let style_xml = match (h_lvl, align_val) {
+    (Some(lvl), Some(jc)) => format!(
+        r#"<w:pPr><w:pStyle w:val="Heading{}"/><w:jc w:val="{}"/></w:pPr>"#,
+        lvl, jc
+    ),
+    (Some(lvl), None) => format!(r#"<w:pPr><w:pStyle w:val="Heading{}"/></w:pPr>"#, lvl),
+    (None, Some(jc)) => format!(r#"<w:pPr><w:jc w:val="{}"/></w:pPr>"#, jc),
+    (None, None) => String::new(),
 };
 let mut rpr_xml = String::new();
 let clean_ff = block
@@ -2032,7 +2315,19 @@ let clean_ff = block
 let valid_sz = block
     .font_size
     .filter(|sz| sz.is_finite() && (6.0..=96.0).contains(sz));
-if clean_ff.is_some() || valid_sz.is_some() {
+let valid_color = block
+    .color
+    .as_deref()
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .and_then(|s| normalize_hex_rgb(s).ok());
+let has_rpr = clean_ff.is_some()
+    || valid_sz.is_some()
+    || block.bold.is_some()
+    || block.italic.is_some()
+    || block.underline.is_some()
+    || valid_color.is_some();
+if has_rpr {
     rpr_xml.push_str("<w:rPr>");
     if let Some(ref ff) = clean_ff {
         rpr_xml.push_str(&format!(
@@ -2040,11 +2335,34 @@ if clean_ff.is_some() || valid_sz.is_some() {
             ff
         ));
     }
+    if let Some(bold) = block.bold {
+        if bold {
+            rpr_xml.push_str("<w:b/><w:bCs/>");
+        } else {
+            rpr_xml.push_str(r#"<w:b w:val="0"/><w:bCs w:val="0"/>"#);
+        }
+    }
+    if let Some(italic) = block.italic {
+        if italic {
+            rpr_xml.push_str("<w:i/><w:iCs/>");
+        } else {
+            rpr_xml.push_str(r#"<w:i w:val="0"/><w:iCs w:val="0"/>"#);
+        }
+    }
+    if let Some(ref c) = valid_color {
+        rpr_xml.push_str(&format!(r#"<w:color w:val="{}"/>"#, c));
+    }
     if let Some(sz) = valid_sz {
         let half_pt = ((sz * 2.0).round() as u32).clamp(12, 192);
         rpr_xml.push_str(&format!(
             r#"<w:sz w:val="{0}"/><w:szCs w:val="{0}"/>"#,
             half_pt
+        ));
+    }
+    if let Some(underline) = block.underline {
+        rpr_xml.push_str(&format!(
+            r#"<w:u w:val="{}"/>"#,
+            if underline { "single" } else { "none" }
         ));
     }
     rpr_xml.push_str("</w:rPr>");
@@ -2127,6 +2445,12 @@ return Err("字体名称过长".to_string());
 if block.font_size.is_some_and(|sz| !sz.is_finite() || !(6.0..=96.0).contains(&sz)) {
 return Err("字号范围应在 6-96pt 之间".to_string());
 }
+if block.color.as_deref().map(str::trim).is_some_and(|c| !c.is_empty() && normalize_hex_rgb(c).is_err()) {
+return Err("文字颜色格式应为 #RRGGBB".to_string());
+}
+if block.align.as_deref().map(str::trim).is_some_and(|a| !a.is_empty() && normalize_ooxml_align(a).is_err()) {
+return Err("不支持的段落对齐方式".to_string());
+}
 }
 let warnings = build_minimal_docx(&target, req.title.as_deref(), &req.blocks)?;
 load_docx_as_word_data(
@@ -2175,6 +2499,11 @@ map.insert(
         text: "新通知标题".to_string(),
         font_family: None,
         font_size: None,
+        bold: None,
+        italic: None,
+        underline: None,
+        color: None,
+        align: None,
     },
 );
 let patched = patch_document_xml_bytes(xml.as_bytes(), &map).expect("patch xml");
@@ -2211,6 +2540,11 @@ map.insert(
         text: "改后第二段".to_string(),
         font_family: None,
         font_size: None,
+        bold: None,
+        italic: None,
+        underline: None,
+        color: None,
+        align: None,
     },
 );
 let patched = patch_document_xml_bytes(xml.as_bytes(), &map).expect("patch");
@@ -2231,8 +2565,14 @@ title: Some("放假通知".to_string()),
 blocks: vec![CreateDocxBlock {
 text: "各位同事，本周五提前下班。".to_string(),
 is_heading: false,
+heading_level: None,
 font_family: None,
 font_size: None,
+bold: None,
+italic: None,
+underline: None,
+color: None,
+align: None,
 }],
 expected_modified_ms: None,
 force_overwrite: false,
@@ -2250,6 +2590,11 @@ id: 1,
 text: "各位同事，本周五16:00提前下班。\u{0}".to_string(),
 font_family: None,
 font_size: None,
+bold: None,
+italic: None,
+underline: None,
+color: None,
+align: None,
 }],
 expected_modified_ms: None,
 force_overwrite: false,
@@ -2267,6 +2612,11 @@ id: 999,
 text: "x".to_string(),
 font_family: None,
 font_size: None,
+bold: None,
+italic: None,
+underline: None,
+color: None,
+align: None,
 }],
 expected_modified_ms: None,
 force_overwrite: false,
@@ -2293,6 +2643,11 @@ map.insert(
         text: "新正文".to_string(),
         font_family: None,
         font_size: None,
+        bold: None,
+        italic: None,
+        underline: None,
+        color: None,
+        align: None,
     },
 );
 let patched = patch_document_xml_bytes(xml.as_bytes(), &map).expect("patch");
@@ -2381,6 +2736,11 @@ fn docx_patch_updates_font_family_and_size_while_preserving_media() {
             text: "已换字体正文".to_string(),
             font_family: Some("宋体".to_string()),
             font_size: Some(14.5),
+            bold: None,
+            italic: None,
+            underline: None,
+            color: None,
+            align: None,
         },
     );
     let patched = patch_document_xml_bytes(xml.as_bytes(), &map).expect("patch font");
@@ -2391,5 +2751,133 @@ fn docx_patch_updates_font_family_and_size_while_preserving_media() {
     assert!(out.contains(r#"w:val="29""#), "14.5pt = 29 half-pt missing: {}", out);
     assert!(!out.contains(r#"w:eastAsia="黑体""#), "old font should be replaced: {}", out);
     assert!(out.contains("<w:drawing>"), "media run must survive: {}", out);
+}
+
+#[test]
+fn docx_patch_updates_rich_formatting_and_align_while_preserving_media() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:body>
+<w:p>
+  <w:pPr><w:pStyle w:val="Heading1"/><w:jc w:val="left"/><w:spacing w:after="120"/></w:pPr>
+  <w:r><w:rPr><w:color w:val="111111"/></w:rPr><w:t>旧标题</w:t></w:r>
+  <w:r><w:drawing><w:inline/></w:drawing></w:r>
+</w:p>
+<w:p>
+  <w:r><w:t>无pPr正文</w:t></w:r>
+</w:p>
+</w:body>
+</w:document>"#;
+    let mut map = HashMap::new();
+    map.insert(
+        0usize,
+        PatchTextData {
+            text: "富格式标题".to_string(),
+            font_family: Some("微软雅黑".to_string()),
+            font_size: Some(18.0),
+            bold: Some(true),
+            italic: Some(true),
+            underline: Some(true),
+            color: Some("DC2626".to_string()),
+            align: Some("center"),
+        },
+    );
+    map.insert(
+        1usize,
+        PatchTextData {
+            text: "居中正文".to_string(),
+            font_family: None,
+            font_size: None,
+            bold: Some(false),
+            italic: None,
+            underline: None,
+            color: None,
+            align: Some("both"),
+        },
+    );
+    let patched = patch_document_xml_bytes(xml.as_bytes(), &map).expect("patch rich");
+    let out = String::from_utf8(patched).unwrap();
+    assert!(out.contains(r#"<w:pStyle w:val="Heading1"/>"#), "pStyle must survive: {}", out);
+    assert!(out.contains(r#"<w:spacing w:after="120"/>"#), "spacing must survive: {}", out);
+    assert!(out.contains(r#"<w:jc w:val="center"/>"#), "center align missing: {}", out);
+    assert!(!out.contains(r#"<w:jc w:val="left"/>"#), "old align should be stripped: {}", out);
+    assert!(out.contains("<w:b/><w:bCs/>"), "bold missing: {}", out);
+    assert!(out.contains("<w:i/><w:iCs/>"), "italic missing: {}", out);
+    assert!(out.contains(r#"<w:u w:val="single"/>"#), "underline missing: {}", out);
+    assert!(out.contains(r#"<w:color w:val="DC2626"/>"#), "color missing: {}", out);
+    assert!(!out.contains(r#"<w:color w:val="111111"/>"#), "old color should be replaced: {}", out);
+    assert!(out.contains("<w:drawing>"), "media must survive: {}", out);
+    assert!(out.contains(r#"<w:pPr><w:jc w:val="both"/></w:pPr>"#), "justify pPr missing: {}", out);
+    assert!(out.contains(r#"<w:b w:val="0"/>"#), "explicit unbold missing: {}", out);
+}
+
+#[test]
+fn docx_create_supports_rich_formatting_and_heading_levels() {
+    let tmp_dir = unique_test_dir("docx_rich_create");
+    let path = tmp_dir.join("rich.docx");
+    let path_str = path.to_string_lossy().into_owned();
+
+    let created = create_docx_inner(CreateDocxRequest {
+        target_path: path_str,
+        title: None,
+        blocks: vec![
+            CreateDocxBlock {
+                text: "一级标题".to_string(),
+                is_heading: true,
+                heading_level: Some(1),
+                font_family: Some("黑体".to_string()),
+                font_size: Some(20.0),
+                bold: Some(true),
+                italic: None,
+                underline: None,
+                color: Some("#1D4ED8".to_string()),
+                align: Some("center".to_string()),
+            },
+            CreateDocxBlock {
+                text: "二级小节".to_string(),
+                is_heading: true,
+                heading_level: Some(2),
+                font_family: None,
+                font_size: None,
+                bold: None,
+                italic: Some(true),
+                underline: Some(true),
+                color: None,
+                align: Some("right".to_string()),
+            },
+            CreateDocxBlock {
+                text: "三级条款".to_string(),
+                is_heading: true,
+                heading_level: Some(3),
+                font_family: None,
+                font_size: None,
+                bold: None,
+                italic: None,
+                underline: None,
+                color: None,
+                align: Some("justify".to_string()),
+            },
+        ],
+        expected_modified_ms: None,
+        force_overwrite: false,
+    })
+    .expect("create rich docx");
+
+    assert_eq!(created.blocks.len(), 3);
+    assert_eq!(created.blocks[0].outline_level, Some(1));
+    assert_eq!(created.blocks[1].outline_level, Some(2));
+    assert_eq!(created.blocks[2].outline_level, Some(3));
+
+    let doc_xml = read_document_xml(&path).expect("read doc xml");
+    let doc_str = String::from_utf8(doc_xml).unwrap();
+    assert!(doc_str.contains(r#"<w:pStyle w:val="Heading2"/>"#), "{}", doc_str);
+    assert!(doc_str.contains(r#"<w:pStyle w:val="Heading3"/>"#), "{}", doc_str);
+    assert!(doc_str.contains(r#"<w:jc w:val="center"/>"#), "{}", doc_str);
+    assert!(doc_str.contains(r#"<w:jc w:val="right"/>"#), "{}", doc_str);
+    assert!(doc_str.contains(r#"<w:jc w:val="both"/>"#), "{}", doc_str);
+    assert!(doc_str.contains(r#"<w:color w:val="1D4ED8"/>"#), "{}", doc_str);
+    assert!(doc_str.contains(r#"<w:u w:val="single"/>"#), "{}", doc_str);
+
+    let _ = fs::remove_dir_all(&tmp_dir);
 }
 }

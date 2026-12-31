@@ -176,6 +176,7 @@ const printConfig = ref<PrintConfig>({
   ignorePrintArea: false,
 });
 const printPreviewPayload = ref<PrintPreviewPayload | null>(null);
+const printPreviewTotalPages = ref(1);
 const resolvedExcelPrintScale = ref<number | undefined>(undefined);
 
 interface ToastItem {
@@ -1169,6 +1170,7 @@ async function openPrintModal() {
     return;
   }
   resolvedExcelPrintScale.value = undefined;
+  printPreviewTotalPages.value = 1;
   if (tab.kind === "excel") {
     const ps = excelRefs.get(tab.id)?.getSheetPageSetup() ?? null;
     const hasMargins = Boolean(
@@ -1349,8 +1351,12 @@ async function executePrint() {
       printPreviewPayload.value?.kind === "word_docx"
         ? printPreviewPayload.value.sectionHtmls.length
         : 1;
+    const canFilterBySection =
+      sectionCount > 1 && sectionCount === printPreviewTotalPages.value;
     const parsed = parsePageRange(printConfig.value.pageRange, sectionCount);
-    wordRefs.get(tab.id)?.applyPrintPageFilter(parsed.valid ? parsed.pages : null);
+    wordRefs
+      .get(tab.id)
+      ?.applyPrintPageFilter(canFilterBySection && parsed.valid ? parsed.pages : null);
   } else if (tab.kind === "markdown") {
     markdownRefs.get(tab.id)?.flushPreviewForPrint();
   } else if (tab.kind === "ppt") {
@@ -1407,7 +1413,10 @@ function onGlobalKeydown(e: KeyboardEvent) {
     openPrintModal();
   } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f" && activeTab.value?.kind === "word") {
     e.preventDefault();
-    wordRefs.get(activeTab.value.id)?.openNavSearch();
+    wordRefs.get(activeTab.value.id)?.openNavSearch(false);
+  } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "h" && activeTab.value?.kind === "word") {
+    e.preventDefault();
+    wordRefs.get(activeTab.value.id)?.openNavSearch(true);
   }
 }
 
@@ -1981,6 +1990,7 @@ onBeforeUnmount(() => {
       @refresh-printers="refreshPrinters(true)"
       @confirm-print="executePrint"
       @excel-scale-resolved="resolvedExcelPrintScale = $event"
+      @total-pages="printPreviewTotalPages = $event"
     />
 
     <!-- Default Apps Modal -->
