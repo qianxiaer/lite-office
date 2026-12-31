@@ -1864,7 +1864,42 @@ onBeforeUnmount(() => {
     <!-- Frameless integrated titlebar / toolbar -->
     <header class="top-toolbar no-print" data-tauri-drag-region>
       <div class="brand-group" data-tauri-drag-region @dblclick="handleToggleMaximize">
-        <div class="brand-badge" data-tauri-drag-region>LO</div>
+        <div class="brand-badge" data-tauri-drag-region aria-hidden="true">
+          <svg viewBox="0 0 32 32" width="24" height="24" fill="none">
+            <rect
+              x="4"
+              y="6"
+              width="13"
+              height="19"
+              rx="2.6"
+              transform="rotate(-12 10.5 15.5)"
+              fill="#16A34A"
+            />
+            <rect
+              x="15"
+              y="6"
+              width="13"
+              height="19"
+              rx="2.6"
+              transform="rotate(12 21.5 15.5)"
+              fill="#EA580C"
+            />
+            <rect
+              x="8.5"
+              y="6"
+              width="15"
+              height="21"
+              rx="2.8"
+              fill="#FFFFFF"
+              fill-opacity="0.93"
+              stroke="#CBD5E1"
+              stroke-width="0.9"
+            />
+            <rect x="11.2" y="9.4" width="9.6" height="3.2" rx="1.1" fill="#1D4ED8" />
+            <rect x="11.2" y="15.1" width="9.2" height="1.6" rx="0.8" fill="#94A3B8" />
+            <rect x="11.2" y="18.7" width="6.5" height="1.6" rx="0.8" fill="#94A3B8" />
+          </svg>
+        </div>
         <span class="brand-name" data-tauri-drag-region>LiteOffice</span>
       </div>
 
