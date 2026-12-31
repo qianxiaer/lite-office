@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { AppWindow, FolderOpen, FileCode2, FileSpreadsheet, FileText, Presentation, Clock, Trash2, Upload } from "lucide-vue-next";
+import { AppWindow, FolderOpen, Clock, Trash2, Upload } from "lucide-vue-next";
+import FileTypeIcon from "./FileTypeIcon.vue";
 
 export interface RecentFileItem {
   path: string;
@@ -74,7 +75,7 @@ function formatTime(ts: number): string {
 
         <button class="quick-card" @click="emit('new-excel')">
           <div class="quick-icon excel">
-            <FileSpreadsheet :size="20" />
+            <FileTypeIcon kind="excel" :size="24" />
           </div>
           <div class="quick-body">
             <div class="quick-title">新建电子表格</div>
@@ -84,7 +85,7 @@ function formatTime(ts: number): string {
 
         <button class="quick-card" @click="emit('new-word')">
           <div class="quick-icon word">
-            <FileText :size="20" />
+            <FileTypeIcon kind="word" :size="24" />
           </div>
           <div class="quick-body">
             <div class="quick-title">新建 Word 文档</div>
@@ -94,7 +95,7 @@ function formatTime(ts: number): string {
 
         <button class="quick-card" @click="emit('new-ppt')">
           <div class="quick-icon ppt">
-            <Presentation :size="20" />
+            <FileTypeIcon kind="ppt" :size="24" />
           </div>
           <div class="quick-body">
             <div class="quick-title">新建演示文稿</div>
@@ -104,7 +105,7 @@ function formatTime(ts: number): string {
 
         <button class="quick-card" @click="emit('new-markdown')">
           <div class="quick-icon markdown">
-            <FileCode2 :size="20" />
+            <FileTypeIcon kind="markdown" :size="24" />
           </div>
           <div class="quick-body">
             <div class="quick-title">新建 Markdown</div>
@@ -127,10 +128,7 @@ function formatTime(ts: number): string {
         <ul class="recent-list">
           <li v-for="item in recentFiles" :key="item.path">
             <button class="recent-row" @click="emit('open-recent', item.path)">
-              <FileSpreadsheet v-if="item.kind === 'excel'" :size="16" class="icon-excel" />
-              <Presentation v-else-if="item.kind === 'ppt'" :size="16" class="icon-ppt" />
-              <FileCode2 v-else-if="item.kind === 'markdown'" :size="16" class="icon-md" />
-              <FileText v-else :size="16" class="icon-word" />
+              <FileTypeIcon :kind="item.kind" :ext="item.name" :size="20" />
               <div class="recent-meta">
                 <div class="recent-name">{{ item.name }}</div>
                 <div class="recent-path">{{ item.path }}</div>

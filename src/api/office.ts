@@ -1,10 +1,33 @@
+export type BorderLineStyle =
+  | "thin"
+  | "medium"
+  | "thick"
+  | "dashed"
+  | "dotted"
+  | "double";
+
+export interface CellBorderSide {
+  style: BorderLineStyle;
+  color?: string | null;
+}
+
+export interface CellBorders {
+  top?: CellBorderSide | null;
+  right?: CellBorderSide | null;
+  bottom?: CellBorderSide | null;
+  left?: CellBorderSide | null;
+}
+
 export interface CellStyle {
   bold: boolean;
   italic: boolean;
   align?: "left" | "center" | "right" | null;
+  v_align?: "top" | "middle" | "bottom" | null;
+  wrap_text?: boolean;
   font_size?: number | null;
   color?: string | null;
   bg_color?: string | null;
+  borders?: CellBorders | null;
 }
 
 export interface CellEntry {
@@ -13,6 +36,7 @@ export interface CellEntry {
   value: string;
   formula?: string | null;
   style?: CellStyle | null;
+  num_fmt?: string | null;
 }
 
 export interface MergeRange {
@@ -27,6 +51,7 @@ export interface SheetData {
   rows: number;
   cols: number;
   col_widths: number[];
+  row_heights?: number[];
   cells: CellEntry[];
   merges: MergeRange[];
   total_rows: number;
@@ -78,6 +103,7 @@ export interface DocxBlock {
   col_index?: number | null;
   text: string;
   style_hint?: string | null;
+  outline_level?: number | null;
 }
 
 export interface WordDocumentData {

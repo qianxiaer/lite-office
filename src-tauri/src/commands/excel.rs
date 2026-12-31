@@ -6,8 +6,8 @@ use crate::commands::common::{
     MAX_SHEETS, MAX_XML_BYTES,
 };
 use crate::models::{
-    CellEntry, CellStyle, MergeRange, SaveResult, SaveSpreadsheetRequest, SheetData,
-    SpreadsheetData,
+    CellBorderSide, CellBorders, CellEntry, CellStyle, MergeRange, SaveResult,
+    SaveSpreadsheetRequest, SheetData, SpreadsheetData,
 };
 use calamine::{open_workbook_auto, Data, Reader};
 use encoding_rs::GB18030;
@@ -17,7 +17,9 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use umya_spreadsheet::structs::{HorizontalAlignmentValues, Style};
+use umya_spreadsheet::structs::{
+    Border, BorderStyleValues, HorizontalAlignmentValues, Style, VerticalAlignmentValues,
+};
 use umya_spreadsheet::{reader, writer, Spreadsheet};
 use zip::ZipArchive;
 
@@ -27,6 +29,7 @@ const MAX_CSV_SCAN_ROWS: usize = 200_000;
 const COL_WIDTH_PX_PER_UNIT: f64 = 7.5;
 const MIN_COL_WIDTH_PX: f64 = 24.0;
 const MAX_COL_WIDTH_PX: f64 = 1200.0;
+const ROW_HEIGHT_PX_PER_PT: f64 = 96.0 / 72.0;
 const DEFAULT_XLSX_COL_WIDTH_PX: f64 = 108.0;
 const DEFAULT_CSV_COL_WIDTH_PX: f64 = 120.0;
 
@@ -140,6 +143,7 @@ fn blank_sheet(name: &str) -> SheetData {
         rows: 30,
         cols: 12,
         col_widths: vec![108.0; 12],
+        row_heights: Vec::new(),
         cells: Vec::new(),
         merges: Vec::new(),
         total_rows: 0,
@@ -148,6 +152,419 @@ fn blank_sheet(name: &str) -> SheetData {
         truncated_cols: false,
         cells_incomplete: false,
         merges_incomplete: false,
+    }
+}
+
+/// Howard Hinnant civil-from-days algorithm (days since 1970-01-01).
+fn civil_from_days(z: i64) -> (i32, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = (y + if m <= 2 { 1 } else { 0 }) as i32;
+    (year, m as u32, d as u32)
+}
+
+/// Inverse of `civil_from_days`: days since 1970-01-01.
+fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let y = y as i64 - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = m as u64;
+    let d = d as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+/// Extract first format section excluding quoted literals, escaped chars,
+/// and bracket metadata (while preserving `[h]`/`[m]`/`[s]` duration tokens
+/// and CJK date markers inside quotes).
+fn inspect_format_code(code: &str) -> (String, bool) {
+    let mut tokens = String::new();
+    let mut has_cjk_ymd = false;
+    let mut chars = code.chars().peekable();
+    let mut in_quotes = false;
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                in_quotes = false;
+            } else if matches!(ch, '年' | '月' | '日') {
+                has_cjk_ymd = true;
+            }
+            continue;
+        }
+        match ch {
+            ';' => break,
+            '"' => in_quotes = true,
+            '\\' | '_' | '*' => {
+                let _ = chars.next();
+            }
+            '[' => {
+                let mut inner = String::new();
+                for bc in chars.by_ref() {
+                    if bc == ']' {
+                        break;
+                    }
+                    inner.push(bc);
+                }
+                let lower = inner.trim().to_ascii_lowercase();
+                if matches!(lower.as_str(), "h" | "hh" | "m" | "mm" | "s" | "ss") {
+                    tokens.push('[');
+                    tokens.push_str(&lower);
+                    tokens.push(']');
+                }
+            }
+            other => {
+                if matches!(other, '年' | '月' | '日') {
+                    has_cjk_ymd = true;
+                }
+                tokens.push(other.to_ascii_lowercase());
+            }
+        }
+    }
+    (tokens, has_cjk_ymd)
+}
+
+fn is_date_or_time_format(num_fmt_id: u32, format_code: &str) -> bool {
+    if matches!(num_fmt_id, 14..=22 | 27..=36 | 45..=47 | 50..=58) {
+        return true;
+    }
+    let trimmed = format_code.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("general")
+        || trimmed == "@"
+    {
+        return false;
+    }
+    let (tokens, _) = inspect_format_code(trimmed);
+    if tokens.contains("[h]") || tokens.contains("[m]") || tokens.contains("[s]") {
+        return true;
+    }
+    // Reject obvious numeric/scientific/fraction/currency placeholders unless
+    // accompanied by clear date/time placeholders.
+    let has_date_tokens = tokens.contains('y') || tokens.contains('d');
+    let has_time_tokens = tokens.contains('h') || tokens.contains('s');
+    if has_date_tokens || has_time_tokens {
+        return true;
+    }
+    false
+}
+
+fn format_excel_serial(
+    serial: f64,
+    num_fmt_id: u32,
+    format_code: &str,
+    date1904: bool,
+) -> Option<String> {
+    if !serial.is_finite() || serial < -1.0 || serial > 2_958_465.999 {
+        return None;
+    }
+    let mut day_int = serial.floor() as i64;
+    let frac = (serial - serial.floor()).max(0.0);
+    let mut total_secs = (frac * 86_400.0).round() as u32;
+    if total_secs >= 86_400 {
+        day_int += 1;
+        total_secs = 0;
+    }
+    let hh = total_secs / 3600;
+    let mm = (total_secs % 3600) / 60;
+    let ss = total_secs % 60;
+
+    let (year, month, day) = if date1904 {
+        civil_from_days(day_int - 24_107)
+    } else if day_int == 60 {
+        // Historical Excel 1900-02-29 leap year bug
+        (1900, 2, 29)
+    } else if day_int < 60 {
+        civil_from_days(day_int - 25_568)
+    } else {
+        civil_from_days(day_int - 25_569)
+    };
+
+    // Built-in Excel short date (14) on Chinese Windows Excel is yyyy/m/d,
+    // even though OOXML spec / umya uses "mm-dd-yy" as US placeholder.
+    if num_fmt_id == 14 {
+        return if total_secs == 0 {
+            Some(format!("{}/{}/{}", year, month, day))
+        } else {
+            Some(format!("{}/{}/{} {:02}:{:02}", year, month, day, hh, mm))
+        };
+    }
+    if matches!(num_fmt_id, 18..=21 | 45..=47) {
+        return if ss > 0 || matches!(num_fmt_id, 19 | 21 | 46 | 47) {
+            Some(format!("{:02}:{:02}:{:02}", hh, mm, ss))
+        } else {
+            Some(format!("{:02}:{:02}", hh, mm))
+        };
+    }
+    if num_fmt_id == 22 {
+        return Some(format!("{}/{}/{} {:02}:{:02}", year, month, day, hh, mm));
+    }
+
+    let (tokens, has_cjk_ymd) = inspect_format_code(format_code);
+    if tokens.contains("[h]") {
+        let total_hours = (day_int.max(0) as u64) * 24 + hh as u64;
+        return if tokens.contains('s') {
+            Some(format!("{}:{:02}:{:02}", total_hours, mm, ss))
+        } else {
+            Some(format!("{}:{:02}", total_hours, mm))
+        };
+    }
+
+    let has_y = tokens.contains('y');
+    let has_d = tokens.contains('d');
+    let has_h = tokens.contains('h');
+    let has_s = tokens.contains('s');
+    let has_date_part = has_y || has_d || matches!(num_fmt_id, 15..=17 | 27..=36 | 50..=58);
+    let has_time_part = has_h || has_s;
+
+    if !has_date_part && has_time_part {
+        return if has_s || ss > 0 {
+            Some(format!("{:02}:{:02}:{:02}", hh, mm, ss))
+        } else {
+            Some(format!("{:02}:{:02}", hh, mm))
+        };
+    }
+    if day_int == 0 && !date1904 && total_secs > 0 {
+        return Some(if ss > 0 {
+            format!("{:02}:{:02}:{:02}", hh, mm, ss)
+        } else {
+            format!("{:02}:{:02}", hh, mm)
+        });
+    }
+
+    let date_str = if has_cjk_ymd {
+        if has_y && has_d {
+            format!("{}年{}月{}日", year, month, day)
+        } else if has_y {
+            format!("{}年{}月", year, month)
+        } else {
+            format!("{}月{}日", month, day)
+        }
+    } else if tokens.contains('-') {
+        let pad_m = tokens.contains("mm");
+        let pad_d = tokens.contains("dd");
+        let ms = if pad_m {
+            format!("{:02}", month)
+        } else {
+            format!("{}", month)
+        };
+        let ds = if pad_d {
+            format!("{:02}", day)
+        } else {
+            format!("{}", day)
+        };
+        if has_y && has_d {
+            format!("{}-{}-{}", year, ms, ds)
+        } else if has_y {
+            format!("{}-{}", year, ms)
+        } else {
+            format!("{}-{}", ms, ds)
+        }
+    } else {
+        let pad_m = tokens.contains("mm");
+        let pad_d = tokens.contains("dd");
+        let ms = if pad_m {
+            format!("{:02}", month)
+        } else {
+            format!("{}", month)
+        };
+        let ds = if pad_d {
+            format!("{:02}", day)
+        } else {
+            format!("{}", day)
+        };
+        if has_y || !has_d {
+            format!("{}/{}/{}", year, ms, ds)
+        } else {
+            format!("{}/{}", ms, ds)
+        }
+    };
+
+    if has_time_part || total_secs > 0 {
+        let time_str = if has_s || ss > 0 {
+            format!("{:02}:{:02}:{:02}", hh, mm, ss)
+        } else {
+            format!("{:02}:{:02}", hh, mm)
+        };
+        Some(format!("{} {}", date_str, time_str))
+    } else {
+        Some(date_str)
+    }
+}
+
+fn parse_date_string_to_serial(raw: &str, date1904: bool) -> Option<f64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let (date_part, time_part) = match s.split_once(char::is_whitespace) {
+        Some((d, t)) => (d.trim(), Some(t.trim())),
+        None => (s, None),
+    };
+
+    let (year, month, day): (i32, u32, u32) = if let Some(rest) = date_part.strip_suffix('日') {
+        let (y_str, md) = rest.split_once('年')?;
+        let (m_str, d_str) = md.split_once('月')?;
+        (
+            y_str.parse().ok()?,
+            m_str.parse().ok()?,
+            d_str.parse().ok()?,
+        )
+    } else {
+        let sep = if date_part.contains('/') {
+            '/'
+        } else if date_part.contains('-') {
+            '-'
+        } else if date_part.contains('.') {
+            '.'
+        } else {
+            return None;
+        };
+        let parts: Vec<&str> = date_part.split(sep).collect();
+        if parts.len() != 3 {
+            return None;
+        }
+        (
+            parts[0].parse().ok()?,
+            parts[1].parse().ok()?,
+            parts[2].parse().ok()?,
+        )
+    };
+
+    if !(1900..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let unix_days = days_from_civil(year, month, day);
+    // Reject invalid calendar dates such as 2026/02/30.
+    if civil_from_days(unix_days) != (year, month, day) {
+        return None;
+    }
+
+    let frac = if let Some(tp) = time_part {
+        let tparts: Vec<&str> = tp.split(':').collect();
+        if tparts.len() < 2 || tparts.len() > 3 {
+            return None;
+        }
+        let hh: u32 = tparts[0].parse().ok()?;
+        let mm: u32 = tparts[1].parse().ok()?;
+        let ss: u32 = if tparts.len() == 3 {
+            tparts[2].parse().ok()?
+        } else {
+            0
+        };
+        if hh >= 24 || mm >= 60 || ss >= 60 {
+            return None;
+        }
+        (hh * 3600 + mm * 60 + ss) as f64 / 86_400.0
+    } else {
+        0.0
+    };
+
+    let day_serial = if date1904 {
+        unix_days + 24_107
+    } else {
+        let s1900 = unix_days + 25_569;
+        if s1900 <= 60 {
+            unix_days + 25_568
+        } else {
+            s1900
+        }
+    };
+    Some(day_serial as f64 + frac)
+}
+
+fn read_xlsx_is_date1904(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let Ok(mut archive) = ZipArchive::new(file) else {
+        return false;
+    };
+    let Ok(wb_file) = archive.by_name("xl/workbook.xml") else {
+        return false;
+    };
+    let Ok(wb_bytes) = read_limited(wb_file, MAX_XML_BYTES, "workbook.xml") else {
+        return false;
+    };
+    let mut xml = XmlReader::from_reader(wb_bytes.as_slice());
+    let mut buf = Vec::new();
+    while let Ok(ev) = xml.read_event_into(&mut buf) {
+        match ev {
+            XmlEvent::Empty(ref e) | XmlEvent::Start(ref e)
+                if e.name().local_name().as_ref() == b"workbookPr" =>
+            {
+                for attr in e.attributes().flatten() {
+                    if attr.key.local_name().as_ref() == b"date1904" {
+                        let val = String::from_utf8_lossy(&attr.value);
+                        return val == "1" || val.eq_ignore_ascii_case("true");
+                    }
+                }
+            }
+            XmlEvent::Eof => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    false
+}
+
+fn extract_border_side(b: &Border) -> Option<CellBorderSide> {
+    let style = match b.get_style() {
+        BorderStyleValues::None => return None,
+        BorderStyleValues::Thin | BorderStyleValues::Hair => "thin",
+        BorderStyleValues::Medium => "medium",
+        BorderStyleValues::Thick => "thick",
+        BorderStyleValues::Dotted => "dotted",
+        BorderStyleValues::Double => "double",
+        BorderStyleValues::Dashed
+        | BorderStyleValues::MediumDashed
+        | BorderStyleValues::DashDot
+        | BorderStyleValues::DashDotDot
+        | BorderStyleValues::MediumDashDot
+        | BorderStyleValues::MediumDashDotDot
+        | BorderStyleValues::SlantDashDot => "dashed",
+    };
+    let color = normalize_hex_color(b.get_color().get_argb())
+        .or_else(|| Some("#000000".to_string()));
+    Some(CellBorderSide {
+        style: style.to_string(),
+        color,
+    })
+}
+
+fn write_border_side(target: &mut Border, side: Option<&CellBorderSide>) {
+    match side {
+        Some(s) => {
+            let b_style = match s.style.as_str() {
+                "medium" => BorderStyleValues::Medium,
+                "thick" => BorderStyleValues::Thick,
+                "dashed" => BorderStyleValues::Dashed,
+                "dotted" => BorderStyleValues::Dotted,
+                "double" => BorderStyleValues::Double,
+                _ => BorderStyleValues::Thin,
+            };
+            target.set_style(b_style);
+            let color_hex = s.color.as_deref().unwrap_or("#000000");
+            target.get_color_mut().set_argb(to_argb(color_hex));
+        }
+        None => {
+            target.set_style(BorderStyleValues::None);
+        }
+    }
+}
+
+fn encode_num_fmt_tag(nf_id: u32, nf_code: &str) -> String {
+    if !nf_code.is_empty() && nf_id >= 164 {
+        nf_code.to_string()
+    } else {
+        format!("id:{}", nf_id)
     }
 }
 
@@ -395,6 +812,7 @@ fn open_xlsx(path: &Path, is_xlsm: bool) -> Result<SpreadsheetData, String> {
 
     let book: Spreadsheet =
         reader::xlsx::read(path).map_err(|e| format!("读取 .xlsx 文件失败: {}", e))?;
+    let date1904 = read_xlsx_is_date1904(path);
 
     let mut sheets = Vec::new();
     let mut truncated_any = false;
@@ -485,6 +903,33 @@ fn open_xlsx(path: &Path, is_xlsm: bool) -> Result<SpreadsheetData, String> {
             col_widths.push(width_px.round());
         }
 
+        // Read custom row heights (pt -> px)
+        let default_row_ht = *ws.get_sheet_format_properties().get_default_row_height();
+        let mut row_heights_map: HashMap<usize, f64> = HashMap::new();
+        let mut max_custom_row_idx = 0usize;
+        for row_dim in ws.get_row_dimensions() {
+            let row_num = *row_dim.get_row_num() as usize;
+            let ht_pt = *row_dim.get_height();
+            if row_num >= 1 && row_num <= display_rows && ht_pt > 0.0 {
+                let is_custom = *row_dim.get_custom_height()
+                    || default_row_ht <= 0.0
+                    || (ht_pt - default_row_ht).abs() > 0.5;
+                if is_custom {
+                    let px = (ht_pt * ROW_HEIGHT_PX_PER_PT).clamp(18.0, 800.0).round();
+                    let idx = row_num - 1;
+                    row_heights_map.insert(idx, px);
+                    max_custom_row_idx = max_custom_row_idx.max(idx + 1);
+                }
+            }
+        }
+        let mut row_heights = Vec::new();
+        if max_custom_row_idx > 0 {
+            row_heights.resize(max_custom_row_idx, 0.0);
+            for (idx, px) in row_heights_map {
+                row_heights[idx] = px;
+            }
+        }
+
         let mut cells = Vec::new();
         let mut sheet_truncated = truncated;
         // Once the cell cap is hit, this and every later sheet are missing
@@ -525,15 +970,32 @@ fn open_xlsx(path: &Path, is_xlsm: bool) -> Result<SpreadsheetData, String> {
                 None
             };
 
-            let display_val = if formula.is_some() && raw_value.is_empty() {
+            let mut display_val = if formula.is_some() && raw_value.is_empty() {
                 cell.get_cell_value().get_value().to_string()
             } else {
                 raw_value
             };
+
+            let st = cell.get_style();
+            let mut num_fmt: Option<String> = None;
+            if let Some(nf) = st.get_number_format() {
+                let nf_id = *nf.get_number_format_id();
+                let nf_code = nf.get_format_code();
+                if is_date_or_time_format(nf_id, nf_code) {
+                    num_fmt = Some(encode_num_fmt_tag(nf_id, nf_code));
+                    if let Ok(serial) = display_val.trim().parse::<f64>() {
+                        if let Some(formatted) =
+                            format_excel_serial(serial, nf_id, nf_code, date1904)
+                        {
+                            display_val = formatted;
+                        }
+                    }
+                }
+            }
+
             let display_val: String = display_val.chars().take(MAX_CELL_TEXT_CHARS).collect();
 
             let mut style = CellStyle::default();
-            let st = cell.get_style();
             if let Some(font) = st.get_font() {
                 if *font.get_bold() {
                     style.bold = true;
@@ -565,6 +1027,21 @@ fn open_xlsx(path: &Path, is_xlsm: bool) -> Result<SpreadsheetData, String> {
                     }
                     _ => {}
                 }
+                match align.get_vertical() {
+                    VerticalAlignmentValues::Top => {
+                        style.v_align = Some("top".to_string());
+                    }
+                    VerticalAlignmentValues::Center => {
+                        style.v_align = Some("middle".to_string());
+                    }
+                    VerticalAlignmentValues::Bottom => {
+                        style.v_align = Some("bottom".to_string());
+                    }
+                    _ => {}
+                }
+                if *align.get_wrap_text() {
+                    style.wrap_text = true;
+                }
             }
             if let Some(bg) = st.get_background_color() {
                 if let Some(hex) = normalize_hex_color(bg.get_argb()) {
@@ -573,10 +1050,25 @@ fn open_xlsx(path: &Path, is_xlsm: bool) -> Result<SpreadsheetData, String> {
                     }
                 }
             }
+            if let Some(borders) = st.get_borders() {
+                let parsed = CellBorders {
+                    top: extract_border_side(borders.get_top_border()),
+                    right: extract_border_side(borders.get_right_border()),
+                    bottom: extract_border_side(borders.get_bottom_border()),
+                    left: extract_border_side(borders.get_left_border()),
+                };
+                if !parsed.is_empty() {
+                    style.borders = Some(parsed);
+                }
+            }
 
             let style_opt = if style.is_default() { None } else { Some(style) };
 
-            if !display_val.is_empty() || formula.is_some() || style_opt.is_some() {
+            if !display_val.is_empty()
+                || formula.is_some()
+                || style_opt.is_some()
+                || num_fmt.is_some()
+            {
                 total_cells += 1;
                 cells.push(CellEntry {
                     row,
@@ -584,6 +1076,7 @@ fn open_xlsx(path: &Path, is_xlsm: bool) -> Result<SpreadsheetData, String> {
                     value: display_val,
                     formula,
                     style: style_opt,
+                    num_fmt,
                 });
             }
         }
@@ -625,11 +1118,82 @@ fn open_xlsx(path: &Path, is_xlsm: bool) -> Result<SpreadsheetData, String> {
             ));
         }
 
+        // Synthesize outer borders onto each merge root cell so merged cells
+        // (whose right/bottom border XML lives on the trailing sub-cells) render
+        // complete box borders without losing edges.
+        if !merges.is_empty() {
+            let mut idx_by_coord: HashMap<(usize, usize), usize> =
+                HashMap::with_capacity(cells.len());
+            for (i, ce) in cells.iter().enumerate() {
+                idx_by_coord.insert((ce.row, ce.col), i);
+            }
+            for m in &merges {
+                let side_of = |r: usize, c: usize| -> Option<&CellBorders> {
+                    idx_by_coord
+                        .get(&(r, c))
+                        .and_then(|&i| cells[i].style.as_ref())
+                        .and_then(|s| s.borders.as_ref())
+                };
+                let top = side_of(m.start_row, m.start_col)
+                    .and_then(|b| b.top.clone())
+                    .or_else(|| {
+                        (m.start_col..=m.end_col)
+                            .find_map(|c| side_of(m.start_row, c).and_then(|b| b.top.clone()))
+                    });
+                let bottom = side_of(m.end_row, m.start_col)
+                    .and_then(|b| b.bottom.clone())
+                    .or_else(|| {
+                        (m.start_col..=m.end_col)
+                            .find_map(|c| side_of(m.end_row, c).and_then(|b| b.bottom.clone()))
+                    });
+                let left = side_of(m.start_row, m.start_col)
+                    .and_then(|b| b.left.clone())
+                    .or_else(|| {
+                        (m.start_row..=m.end_row)
+                            .find_map(|r| side_of(r, m.start_col).and_then(|b| b.left.clone()))
+                    });
+                let right = side_of(m.start_row, m.end_col)
+                    .and_then(|b| b.right.clone())
+                    .or_else(|| {
+                        (m.start_row..=m.end_row)
+                            .find_map(|r| side_of(r, m.end_col).and_then(|b| b.right.clone()))
+                    });
+                let combined = CellBorders {
+                    top,
+                    right,
+                    bottom,
+                    left,
+                };
+                if !combined.is_empty() {
+                    if let Some(&root_idx) = idx_by_coord.get(&(m.start_row, m.start_col)) {
+                        let st = cells[root_idx].style.get_or_insert_with(CellStyle::default);
+                        st.borders = Some(combined);
+                    } else if total_cells < MAX_CELLS_TOTAL {
+                        total_cells += 1;
+                        let new_idx = cells.len();
+                        idx_by_coord.insert((m.start_row, m.start_col), new_idx);
+                        cells.push(CellEntry {
+                            row: m.start_row,
+                            col: m.start_col,
+                            value: String::new(),
+                            formula: None,
+                            style: Some(CellStyle {
+                                borders: Some(combined),
+                                ..Default::default()
+                            }),
+                            num_fmt: None,
+                        });
+                    }
+                }
+            }
+        }
+
         sheets.push(SheetData {
             name,
             rows: display_rows,
             cols: display_cols,
             col_widths,
+            row_heights,
             cells,
             merges,
             total_rows,
@@ -689,7 +1253,14 @@ fn calamine_cell_to_string(data: &Data) -> String {
                 "FALSE".to_string()
             }
         }
-        Data::DateTime(dt) => dt.to_string(),
+        Data::DateTime(dt) => {
+            let f = dt.as_f64();
+            if f >= 0.0 && f < 1.0 {
+                format_excel_serial(f, 21, "hh:mm:ss", false).unwrap_or_else(|| dt.to_string())
+            } else {
+                format_excel_serial(f, 14, "", false).unwrap_or_else(|| dt.to_string())
+            }
+        }
         Data::DateTimeIso(s) => s.clone(),
         Data::DurationIso(s) => s.clone(),
         Data::Error(e) => format!("#{:?}", e),
@@ -756,6 +1327,7 @@ fn open_xls(path: &Path) -> Result<SpreadsheetData, String> {
                         value: v.chars().take(MAX_CELL_TEXT_CHARS).collect(),
                         formula: None,
                         style: None,
+                        num_fmt: None,
                     });
                 }
             }
@@ -768,6 +1340,7 @@ fn open_xls(path: &Path) -> Result<SpreadsheetData, String> {
             rows: display_rows,
             cols: display_cols,
             col_widths: vec![108.0; display_cols],
+            row_heights: Vec::new(),
             cells,
             merges: Vec::new(),
             total_rows,
@@ -867,6 +1440,7 @@ fn parse_csv_records_delim<R: Read>(reader: R, delimiter: u8) -> Result<CsvParse
                     value: field.chars().take(MAX_CELL_TEXT_CHARS).collect(),
                     formula: None,
                     style: None,
+                    num_fmt: None,
                 });
             }
         }
@@ -1015,6 +1589,7 @@ fn open_csv(path: &Path) -> Result<SpreadsheetData, String> {
             rows: display_rows,
             cols: display_cols,
             col_widths: vec![120.0; display_cols],
+            row_heights: Vec::new(),
             cells: parsed.cells,
             merges: Vec::new(),
             total_rows: parsed.total_rows,
@@ -1091,8 +1666,55 @@ fn apply_style_to_cell(cell: &mut umya_spreadsheet::Cell, style: &CellStyle) {
         };
         st.get_alignment_mut().set_horizontal(h);
     }
+    if let Some(ref v_align) = style.v_align {
+        let v = match v_align.as_str() {
+            "top" => VerticalAlignmentValues::Top,
+            "middle" => VerticalAlignmentValues::Center,
+            _ => VerticalAlignmentValues::Bottom,
+        };
+        st.get_alignment_mut().set_vertical(v);
+    }
+    if style.wrap_text || st.get_alignment().is_some() {
+        st.get_alignment_mut().set_wrap_text(style.wrap_text);
+    }
     if let Some(ref bg) = style.bg_color {
         st.set_background_color(to_argb(bg));
+    }
+    match style.borders {
+        Some(ref b) => {
+            let borders = st.get_borders_mut();
+            write_border_side(borders.get_top_border_mut(), b.top.as_ref());
+            write_border_side(borders.get_right_border_mut(), b.right.as_ref());
+            write_border_side(borders.get_bottom_border_mut(), b.bottom.as_ref());
+            write_border_side(borders.get_left_border_mut(), b.left.as_ref());
+        }
+        None if st.get_borders().is_some() => {
+            let borders = st.get_borders_mut();
+            write_border_side(borders.get_top_border_mut(), None);
+            write_border_side(borders.get_right_border_mut(), None);
+            write_border_side(borders.get_bottom_border_mut(), None);
+            write_border_side(borders.get_left_border_mut(), None);
+        }
+        None => {}
+    }
+}
+
+fn clear_editable_style_on_cell(cell: &mut umya_spreadsheet::Cell) {
+    let st = cell.get_style_mut();
+    if st.get_font().is_some() {
+        let font = st.get_font_mut();
+        font.set_bold(false);
+        font.set_italic(false);
+    }
+    if st.get_alignment().is_some() {
+        st.get_alignment_mut().set_wrap_text(false);
+    }
+    if st.get_borders().is_some() {
+        let borders = st.get_borders_mut();
+        write_border_side(borders.get_top_border_mut(), None);
+        write_border_side(borders.get_right_border_mut(), None);
+        write_border_side(borders.get_bottom_border_mut(), None);
+        write_border_side(borders.get_left_border_mut(), None);
     }
 }
 
@@ -1199,6 +1821,32 @@ fn validate_save_request(req: &SaveSpreadsheetRequest) -> Result<(), String> {
                         return Err(format!("不合法的对齐方式: {}", align));
                     }
                 }
+                if let Some(v_align) = &style.v_align {
+                    if !matches!(v_align.as_str(), "top" | "middle" | "bottom") {
+                        return Err(format!("不合法的垂直对齐方式: {}", v_align));
+                    }
+                }
+                if let Some(borders) = &style.borders {
+                    for side in [
+                        &borders.top,
+                        &borders.right,
+                        &borders.bottom,
+                        &borders.left,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        if !matches!(
+                            side.style.as_str(),
+                            "thin" | "medium" | "thick" | "dashed" | "dotted" | "double"
+                        ) {
+                            return Err(format!("不合法的边框样式: {}", side.style));
+                        }
+                        if let Some(color) = &side.color {
+                            validate_color(color, "边框")?;
+                        }
+                    }
+                }
                 if let Some(sz) = style.font_size {
                     if !sz.is_finite() || !(4.0..=96.0).contains(&sz) {
                         return Err("字号超出范围".to_string());
@@ -1209,6 +1857,14 @@ fn validate_save_request(req: &SaveSpreadsheetRequest) -> Result<(), String> {
         for w in &sheet.col_widths {
             if !w.is_finite() || *w < 0.0 || *w > 2000.0 {
                 return Err("列宽数值不合法".to_string());
+            }
+        }
+        if sheet.row_heights.len() > MAX_EDIT_ROWS {
+            return Err(format!("工作表「{}」行高数量过多", sheet.name));
+        }
+        for h in &sheet.row_heights {
+            if !h.is_finite() || *h < 0.0 || *h > 1000.0 {
+                return Err("行高数值不合法".to_string());
             }
         }
     }
@@ -1275,7 +1931,7 @@ fn set_cell_text(cell: &mut umya_spreadsheet::Cell, value: String) {
 fn save_as_xlsx(req: &SaveSpreadsheetRequest, target: &Path) -> Result<Vec<String>, String> {
     let warnings: Vec<String> = Vec::new();
 
-    let mut book = if req.preserve_original {
+    let (mut book, date1904) = if req.preserve_original {
         // Preserve mode must never silently fall back to an empty workbook:
         // that would overwrite the user's file with only the visible view.
         let src_raw = req
@@ -1287,11 +1943,13 @@ fn save_as_xlsx(req: &SaveSpreadsheetRequest, target: &Path) -> Result<Vec<Strin
             .map_err(|e| format!("原位保存读取源文件失败，已中止保存（未改动原文件）: {}", e))?;
         validate_zip_package(&src)
             .map_err(|e| format!("源文件校验失败，已中止保存（未改动原文件）: {}", e))?;
-        reader::xlsx::read(&src).map_err(|e| {
+        let is_1904 = read_xlsx_is_date1904(&src);
+        let b = reader::xlsx::read(&src).map_err(|e| {
             format!("读取源 .xlsx 失败，已中止保存（未改动原文件）: {}", e)
-        })?
+        })?;
+        (b, is_1904)
     } else {
-        umya_spreadsheet::new_file_empty_worksheet()
+        (umya_spreadsheet::new_file_empty_worksheet(), false)
     };
 
     let mut warnings = warnings;
@@ -1382,11 +2040,39 @@ fn save_as_xlsx(req: &SaveSpreadsheetRequest, target: &Path) -> Result<Vec<Strin
             }
         }
 
+        for (r_idx, h_px) in sheet_data.row_heights.iter().enumerate().take(MAX_EDIT_ROWS) {
+            if *h_px > 0.0 {
+                let row_num = (r_idx + 1) as u32;
+                let pt = ((*h_px / ROW_HEIGHT_PX_PER_PT).clamp(10.0, 600.0) * 100.0).round() / 100.0;
+                if req.preserve_original {
+                    if let Some(existing) = ws.get_row_dimension(&row_num) {
+                        if (*existing.get_height() - pt).abs() <= 0.5 {
+                            continue;
+                        }
+                    }
+                }
+                ws.get_row_dimension_mut(&row_num).set_height(pt);
+            }
+        }
+
         for entry in &sheet_data.cells {
             let col_num = (entry.col + 1) as u32;
             let row_num = (entry.row + 1) as u32;
             let cell = ws.get_cell_mut((col_num, row_num));
             let (clean_value, _) = sanitize_xml_text(&entry.value);
+
+            let orig_is_date = cell.get_style().get_number_format().is_some_and(|nf| {
+                is_date_or_time_format(*nf.get_number_format_id(), nf.get_format_code())
+            });
+            let tagged_date = entry.num_fmt.as_deref().is_some_and(|tag| {
+                if let Some(id_str) = tag.strip_prefix("id:") {
+                    id_str
+                        .parse::<u32>()
+                        .is_ok_and(|id| is_date_or_time_format(id, ""))
+                } else {
+                    is_date_or_time_format(0, tag)
+                }
+            });
 
             match &entry.formula {
                 Some(formula) => {
@@ -1402,11 +2088,83 @@ fn save_as_xlsx(req: &SaveSpreadsheetRequest, target: &Path) -> Result<Vec<Strin
                         }
                     }
                 }
-                None => set_cell_text(cell, clean_value),
+                None => {
+                    if (orig_is_date || tagged_date) && !clean_value.is_empty() {
+                        if let Some(serial) = parse_date_string_to_serial(&clean_value, date1904) {
+                            cell.set_value_number(serial);
+                            if !orig_is_date {
+                                let code = match entry.num_fmt.as_deref() {
+                                    Some(tag) if !tag.starts_with("id:") && !tag.is_empty() => tag,
+                                    _ => "yyyy/m/d",
+                                };
+                                cell.get_style_mut()
+                                    .get_number_format_mut()
+                                    .set_format_code(code);
+                            }
+                        } else {
+                            set_cell_text(cell, clean_value);
+                        }
+                    } else {
+                        set_cell_text(cell, clean_value);
+                    }
+                }
             }
 
             if let Some(ref st) = entry.style {
                 apply_style_to_cell(cell, st);
+            } else if req.preserve_original {
+                clear_editable_style_on_cell(cell);
+            }
+        }
+
+        // Propagate merged root cell borders to outer sub-cells so standard
+        // Excel/WPS readers display the full perimeter of merged cells.
+        for m in &sheet_data.merges {
+            let root_col = (m.start_col + 1) as u32;
+            let root_row = (m.start_row + 1) as u32;
+            if let Some(root_entry) = incoming_map.get(&(root_col, root_row)) {
+                let root_borders = root_entry
+                    .style
+                    .as_ref()
+                    .and_then(|s| s.borders.clone());
+                let (top_side, right_side, bottom_side, left_side) = match root_borders {
+                    Some(b) => (b.top, b.right, b.bottom, b.left),
+                    None => (None, None, None, None),
+                };
+                if !req.preserve_original
+                    && top_side.is_none()
+                    && right_side.is_none()
+                    && bottom_side.is_none()
+                    && left_side.is_none()
+                {
+                    continue;
+                }
+                for c in m.start_col..=m.end_col {
+                    let c_num = (c + 1) as u32;
+                    let top_cell = ws.get_cell_mut((c_num, root_row));
+                    write_border_side(
+                        top_cell.get_style_mut().get_borders_mut().get_top_border_mut(),
+                        top_side.as_ref(),
+                    );
+                    let bot_cell = ws.get_cell_mut((c_num, (m.end_row + 1) as u32));
+                    write_border_side(
+                        bot_cell.get_style_mut().get_borders_mut().get_bottom_border_mut(),
+                        bottom_side.as_ref(),
+                    );
+                }
+                for r in m.start_row..=m.end_row {
+                    let r_num = (r + 1) as u32;
+                    let left_cell = ws.get_cell_mut((root_col, r_num));
+                    write_border_side(
+                        left_cell.get_style_mut().get_borders_mut().get_left_border_mut(),
+                        left_side.as_ref(),
+                    );
+                    let right_cell = ws.get_cell_mut(((m.end_col + 1) as u32, r_num));
+                    write_border_side(
+                        right_cell.get_style_mut().get_borders_mut().get_right_border_mut(),
+                        right_side.as_ref(),
+                    );
+                }
             }
         }
 
@@ -1702,6 +2460,7 @@ mod tests {
             rows: 30,
             cols: 12,
             col_widths: vec![120.0; 12],
+            row_heights: Vec::new(),
             cells,
             merges: Vec::new(),
             total_rows: 3,
@@ -1743,6 +2502,7 @@ mod tests {
                     bold: true,
                     ..Default::default()
                 }),
+                num_fmt: None,
             },
             CellEntry {
                 row: 1,
@@ -1750,6 +2510,7 @@ mod tests {
                 value: "打印机耗材".to_string(),
                 formula: None,
                 style: None,
+                num_fmt: None,
             },
             CellEntry {
                 row: 2,
@@ -1757,6 +2518,7 @@ mod tests {
                 value: "320".to_string(),
                 formula: Some("=SUM(B2:B2)".to_string()),
                 style: None,
+                num_fmt: None,
             },
             // Text starting with '=' must round-trip as text, not a formula.
             CellEntry {
@@ -1765,6 +2527,7 @@ mod tests {
                 value: "=这不是公式".to_string(),
                 formula: None,
                 style: None,
+                num_fmt: None,
             },
         ]);
 
@@ -1825,6 +2588,7 @@ mod tests {
             value: "=cmd|' /C calc'!A0".to_string(),
             formula: None,
             style: None,
+            num_fmt: None,
         }]);
         save_spreadsheet_inner(save_req(&out, vec![sheet])).expect("save csv");
         let text = fs::read_to_string(&out).unwrap();
@@ -1891,6 +2655,7 @@ mod tests {
                 value: "110101199001011234".to_string(),
                 formula: None,
                 style: None,
+                num_fmt: None,
             },
             CellEntry {
                 row: 1,
@@ -1898,6 +2663,7 @@ mod tests {
                 value: "00123".to_string(),
                 formula: None,
                 style: None,
+                num_fmt: None,
             },
             CellEntry {
                 row: 2,
@@ -1905,6 +2671,7 @@ mod tests {
                 value: "42".to_string(),
                 formula: None,
                 style: None,
+                num_fmt: None,
             },
         ]);
         save_spreadsheet_inner(save_req(&path, vec![sheet])).expect("save");
@@ -2002,12 +2769,14 @@ mod tests {
             rows: 30,
             cols: 14,
             col_widths: widths,
+            row_heights: Vec::new(),
             cells: vec![CellEntry {
                 row: 0,
                 col: 0,
                 value: "标题".to_string(),
                 formula: None,
                 style: None,
+                num_fmt: None,
             }],
             merges: Vec::new(),
             total_rows: 1,
@@ -2104,6 +2873,7 @@ mod tests {
             value: "测试".to_string(),
             formula: None,
             style: None,
+            num_fmt: None,
         }]);
         sheet.col_widths[0] = 260.0;
         let res = save_spreadsheet_inner(save_req(&path, vec![sheet])).expect("save csv");
@@ -2121,6 +2891,7 @@ mod tests {
             value: "默认宽".to_string(),
             formula: None,
             style: None,
+            num_fmt: None,
         }]);
         default_xlsx_sheet.col_widths = vec![DEFAULT_XLSX_COL_WIDTH_PX; 12];
         let default_res =
@@ -2135,5 +2906,249 @@ mod tests {
             default_res.warnings
         );
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn date_serial_format_and_roundtrip() {
+        assert_eq!(
+            format_excel_serial(46361.0, 14, "", false).as_deref(),
+            Some("2026/12/5")
+        );
+        assert_eq!(
+            format_excel_serial(46387.0, 14, "", false).as_deref(),
+            Some("2026/12/31")
+        );
+        assert_eq!(
+            format_excel_serial(46361.5, 22, "", false).as_deref(),
+            Some("2026/12/5 12:00")
+        );
+        assert_eq!(
+            format_excel_serial(46361.0, 164, "yyyy-mm-dd", false).as_deref(),
+            Some("2026-12-05")
+        );
+        assert_eq!(
+            format_excel_serial(46361.0, 164, r#"yyyy"年"m"月"d"日""#, false).as_deref(),
+            Some("2026年12月5日")
+        );
+        assert_eq!(
+            parse_date_string_to_serial("2026/12/5", false),
+            Some(46361.0)
+        );
+        assert_eq!(
+            parse_date_string_to_serial("2026-12-31", false),
+            Some(46387.0)
+        );
+        assert_eq!(parse_date_string_to_serial("2026-12月", false), None);
+        assert_eq!(parse_date_string_to_serial("2026/02/30", false), None);
+
+        // Save workbook with date serial in numFmtId=14 plus a text cell
+        // carrying numFmtId=14 (must not panic!) and verify preserve roundtrip.
+        let tmp_dir = unique_test_dir("excel_date");
+        let path = tmp_dir.join("dates.xlsx");
+        let mut sheet = sheet_with(vec![
+            CellEntry {
+                row: 0,
+                col: 0,
+                value: "2026/12/5".to_string(),
+                formula: None,
+                style: None,
+                num_fmt: Some("id:14".to_string()),
+            },
+            CellEntry {
+                row: 1,
+                col: 0,
+                value: "已完成".to_string(),
+                formula: None,
+                style: None,
+                num_fmt: Some("id:14".to_string()),
+            },
+        ]);
+        sheet.rows = 30;
+        save_spreadsheet_inner(save_req(&path, vec![sheet])).expect("save date");
+        let mut loaded =
+            open_spreadsheet_inner(path.to_string_lossy().into_owned()).expect("open date");
+        let c0 = loaded.sheets[0]
+            .cells
+            .iter()
+            .find(|c| c.row == 0 && c.col == 0)
+            .expect("date cell");
+        assert_eq!(c0.value, "2026/12/5");
+        assert!(c0.num_fmt.is_some());
+        let c1 = loaded.sheets[0]
+            .cells
+            .iter()
+            .find(|c| c.row == 1 && c.col == 0)
+            .expect("text in date col");
+        assert_eq!(c1.value, "已完成");
+
+        // Edit date cell and preserve save -> numeric serial updated in xlsx
+        if let Some(cell) = loaded.sheets[0]
+            .cells
+            .iter_mut()
+            .find(|c| c.row == 0 && c.col == 0)
+        {
+            cell.value = "2026/12/20".to_string();
+        }
+        let mut req = save_req(&path, loaded.sheets);
+        req.preserve_original = true;
+        req.source_path = Some(path.to_string_lossy().into_owned());
+        save_spreadsheet_inner(req).expect("preserve save date");
+        let reopened =
+            open_spreadsheet_inner(path.to_string_lossy().into_owned()).expect("reopen date");
+        let c0_after = reopened.sheets[0]
+            .cells
+            .iter()
+            .find(|c| c.row == 0 && c.col == 0)
+            .expect("reopened date");
+        assert_eq!(c0_after.value, "2026/12/20");
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn xlsx_borders_wrap_v_align_and_row_heights_roundtrip() {
+        let tmp_dir = unique_test_dir("excel_borders");
+        let path = tmp_dir.join("styled.xlsx");
+        let thin_black = CellBorderSide {
+            style: "thin".to_string(),
+            color: Some("#000000".to_string()),
+        };
+        let thick_blue = CellBorderSide {
+            style: "thick".to_string(),
+            color: Some("#1D4ED8".to_string()),
+        };
+        let mut sheet = sheet_with(vec![
+            CellEntry {
+                row: 0,
+                col: 0,
+                value: "合并标题".to_string(),
+                formula: None,
+                style: Some(CellStyle {
+                    bold: true,
+                    align: Some("center".to_string()),
+                    v_align: Some("middle".to_string()),
+                    wrap_text: true,
+                    borders: Some(CellBorders {
+                        top: Some(thick_blue.clone()),
+                        right: Some(thick_blue.clone()),
+                        bottom: Some(thin_black.clone()),
+                        left: Some(thick_blue.clone()),
+                    }),
+                    ..Default::default()
+                }),
+                num_fmt: None,
+            },
+            CellEntry {
+                row: 1,
+                col: 0,
+                value: "第一行\n第二行长文本".to_string(),
+                formula: None,
+                style: Some(CellStyle {
+                    v_align: Some("top".to_string()),
+                    wrap_text: true,
+                    borders: Some(CellBorders {
+                        top: Some(thin_black.clone()),
+                        right: Some(thin_black.clone()),
+                        bottom: Some(thin_black.clone()),
+                        left: Some(thin_black.clone()),
+                    }),
+                    ..Default::default()
+                }),
+                num_fmt: None,
+            },
+        ]);
+        sheet.merges.push(MergeRange {
+            start_row: 0,
+            start_col: 0,
+            end_row: 0,
+            end_col: 2,
+        });
+        sheet.row_heights = vec![44.0, 64.0];
+
+        save_spreadsheet_inner(save_req(&path, vec![sheet])).expect("save styled");
+        let mut loaded =
+            open_spreadsheet_inner(path.to_string_lossy().into_owned()).expect("open styled");
+
+        let sh = &loaded.sheets[0];
+        assert!(sh.row_heights.len() >= 2);
+        assert!((sh.row_heights[0] - 44.0).abs() <= 2.0, "got {:?}", sh.row_heights);
+        assert!((sh.row_heights[1] - 64.0).abs() <= 2.0, "got {:?}", sh.row_heights);
+
+        let a1 = sh.cells.iter().find(|c| c.row == 0 && c.col == 0).expect("A1");
+        let a1_st = a1.style.as_ref().expect("A1 style");
+        assert!(a1_st.wrap_text);
+        assert_eq!(a1_st.v_align.as_deref(), Some("middle"));
+        let a1_b = a1_st.borders.as_ref().expect("A1 borders");
+        assert_eq!(a1_b.top.as_ref().map(|s| s.style.as_str()), Some("thick"));
+        assert_eq!(a1_b.right.as_ref().map(|s| s.style.as_str()), Some("thick"));
+        assert_eq!(a1_b.bottom.as_ref().map(|s| s.style.as_str()), Some("thin"));
+        assert_eq!(a1_b.left.as_ref().map(|s| s.style.as_str()), Some("thick"));
+
+        let a2 = sh.cells.iter().find(|c| c.row == 1 && c.col == 0).expect("A2");
+        let a2_st = a2.style.as_ref().expect("A2 style");
+        assert!(a2_st.wrap_text);
+        assert_eq!(a2_st.v_align.as_deref(), Some("top"));
+
+        // Clear all borders in preserve mode -> must actually remove borders.
+        for cell in &mut loaded.sheets[0].cells {
+            if let Some(st) = &mut cell.style {
+                st.borders = None;
+            }
+        }
+        let mut req = save_req(&path, loaded.sheets);
+        req.preserve_original = true;
+        req.source_path = Some(path.to_string_lossy().into_owned());
+        save_spreadsheet_inner(req).expect("clear borders save");
+
+        let reopened =
+            open_spreadsheet_inner(path.to_string_lossy().into_owned()).expect("reopen cleared");
+        let a1_cleared = reopened.sheets[0]
+            .cells
+            .iter()
+            .find(|c| c.row == 0 && c.col == 0)
+            .expect("A1 cleared");
+        assert!(
+            a1_cleared
+                .style
+                .as_ref()
+                .and_then(|s| s.borders.as_ref())
+                .is_none_or(|b| b.is_empty()),
+            "borders should be cleared on preserve save"
+        );
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn real_sample_sheet_if_present_formats_dates_and_borders() {
+        let sample = Path::new(r"C:\Users\Alex\Downloads\信息部考核表-陈世豪-12月.xlsx");
+        if !sample.exists() {
+            return;
+        }
+        let loaded =
+            open_spreadsheet_inner(sample.to_string_lossy().into_owned()).expect("open sample");
+        let sh = &loaded.sheets[0];
+        let get = |r: usize, c: usize| sh.cells.iter().find(|x| x.row == r && x.col == c);
+        assert_eq!(get(2, 3).map(|c| c.value.as_str()), Some("2026/12/5"));
+        assert_eq!(get(8, 3).map(|c| c.value.as_str()), Some("2026/12/31"));
+        let a3 = get(2, 0).expect("A3");
+        let a3_st = a3.style.as_ref().expect("A3 style");
+        assert!(a3_st.wrap_text, "A3 should wrap_text");
+        let a3_b = a3_st.borders.as_ref().expect("A3 borders");
+        assert!(a3_b.top.is_some() && a3_b.left.is_some() && a3_b.right.is_some());
+        let a14 = get(13, 0).expect("A14");
+        let a14_b = a14
+            .style
+            .as_ref()
+            .and_then(|s| s.borders.as_ref())
+            .expect("A14 synthesized merge borders");
+        assert!(
+            a14_b.top.is_some()
+                && a14_b.bottom.is_some()
+                && a14_b.left.is_some()
+                && a14_b.right.is_some()
+        );
+        let c3 = get(2, 2).expect("C3");
+        assert!(c3.style.as_ref().is_some_and(|s| s.wrap_text));
+        assert!(!sh.row_heights.is_empty());
     }
 }

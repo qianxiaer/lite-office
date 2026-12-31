@@ -2,6 +2,16 @@
 import { onBeforeUnmount, watch } from "vue";
 import { AppWindow, ExternalLink, RefreshCw, ShieldCheck, Trash2, X } from "lucide-vue-next";
 import type { AssociationSummary } from "../api/office";
+import FileTypeIcon from "./FileTypeIcon.vue";
+
+function extBadgeClass(ext: string): string {
+  const e = ext.toLowerCase();
+  if (e === ".csv") return "csv";
+  if (e === ".xlsx" || e === ".xls" || e === ".xlsm") return "excel";
+  if (e === ".pptx" || e === ".ppt") return "ppt";
+  if (e === ".md") return "markdown";
+  return "word";
+}
 
 const props = defineProps<{
   open: boolean;
@@ -67,16 +77,8 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onModalKeydown));
           <ul v-if="summary" class="assoc-list">
             <li v-for="item in summary.items" :key="item.ext" class="assoc-item">
               <div class="assoc-left">
-                <span
-                  class="ext-badge"
-                  :class="
-                    item.ext === '.md'
-                      ? 'markdown'
-                      : item.ext.startsWith('.x') || item.ext === '.csv'
-                        ? 'excel'
-                        : 'word'
-                  "
-                >
+                <FileTypeIcon :ext="item.ext" :size="24" />
+                <span class="ext-badge" :class="extBadgeClass(item.ext)">
                   {{ item.ext }}
                 </span>
                 <div class="assoc-meta">
@@ -265,16 +267,28 @@ onBeforeUnmount(() => window.removeEventListener("keydown", onModalKeydown));
   border: 1px solid #bbf7d0;
 }
 
+.ext-badge.csv {
+  background: #f0fdfa;
+  color: #0d9488;
+  border: 1px solid #99f6e4;
+}
+
 .ext-badge.word {
   background: var(--accent-word-soft);
   color: var(--accent-word);
   border: 1px solid #bfdbfe;
 }
 
+.ext-badge.ppt {
+  background: var(--accent-ppt-soft);
+  color: var(--accent-ppt);
+  border: 1px solid #fed7aa;
+}
+
 .ext-badge.markdown {
-  background: var(--accent-md-soft);
-  color: var(--accent-md);
-  border: 1px solid #99f6e4;
+  background: #f1f5f9;
+  color: #334155;
+  border: 1px solid #cbd5e1;
 }
 
 .assoc-meta {

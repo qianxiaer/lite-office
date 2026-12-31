@@ -26,6 +26,7 @@ import {
   Upload,
 } from "lucide-vue-next";
 import WelcomeView, { type RecentFileItem } from "./components/WelcomeView.vue";
+import FileTypeIcon from "./components/FileTypeIcon.vue";
 // Heavy editors/modals load lazily; tabs stay mounted (v-show) once opened
 // so drafts, selection and scroll state survive tab switches.
 const ExcelEditor = defineAsyncComponent(() => import("./components/ExcelEditor.vue"));
@@ -902,6 +903,7 @@ async function saveTab(tab: OfficeTab, forceSaveAs = false): Promise<boolean> {
         return false;
       }
       const snapshotVersion = tab.version;
+      word.commitInlineEdit();
       if (tab.word.working_docx_path) {
         const updates = word.getPendingUpdates();
         let targetPath = tab.path;
@@ -1062,6 +1064,7 @@ async function saveActiveTab(forceSaveAs = false) {
 async function handleWordApplyPatch(tab: OfficeTab, updates: { id: number; text: string }[]) {
   if (tab.kind !== "word" || !tab.word?.working_docx_path) return;
   if (savingTabs.value.has(tab.id)) return;
+  wordRefs.get(tab.id)?.commitInlineEdit();
   savingTabs.value.add(tab.id);
   savingTabs.value = new Set(savingTabs.value);
   const snapshotVersion = tab.version;
@@ -1302,6 +1305,9 @@ function onGlobalKeydown(e: KeyboardEvent) {
   } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "p") {
     e.preventDefault();
     openPrintModal();
+  } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f" && activeTab.value?.kind === "word") {
+    e.preventDefault();
+    wordRefs.get(activeTab.value.id)?.openNavSearch();
   }
 }
 
@@ -1738,7 +1744,12 @@ onBeforeUnmount(() => {
         @keydown.enter="activeTabId = tab.id"
         @keydown.space.prevent="activeTabId = tab.id"
       >
-        <span class="tab-type-dot" :class="tab.kind"></span>
+        <FileTypeIcon
+          :kind="tab.kind"
+          :ext="tab.path || tab.title"
+          :size="16"
+          class="tab-file-icon"
+        />
         <span class="doc-tab-title" :title="tab.path || tab.title">{{ tab.title }}</span>
         <span v-if="tab.dirty" class="dirty-dot" title="有未保存更改"></span>
         <button

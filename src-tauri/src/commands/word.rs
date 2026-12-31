@@ -79,6 +79,144 @@ fn read_document_xml(docx_path: &Path) -> Result<Vec<u8>, String> {
     read_zip_entry_limited(&mut archive, "word/document.xml", MAX_XML_BYTES)
 }
 
+fn read_styles_xml_optional(docx_path: &Path) -> Option<Vec<u8>> {
+    let file = File::open(docx_path).ok()?;
+    let mut archive = ZipArchive::new(file).ok()?;
+    let entry = archive.by_name("word/styles.xml").ok()?;
+    read_limited(entry, MAX_XML_BYTES, "word/styles.xml").ok()
+}
+
+fn infer_heading_level_from_label(raw: &str) -> Option<u8> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "title" || trimmed == "标题" {
+        return Some(1);
+    }
+    for prefix in ["heading", "标题"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let num_part = rest.trim();
+            if let Ok(n) = num_part.parse::<u8>() {
+                if (1..=6).contains(&n) {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[derive(Default, Clone)]
+struct StyleMeta {
+    name: Option<String>,
+    based_on: Option<String>,
+    outline_level: Option<u8>,
+}
+
+fn parse_styles_outline_map(styles_xml: &[u8]) -> HashMap<String, u8> {
+    let mut raw_styles: HashMap<String, StyleMeta> = HashMap::new();
+    let mut reader = Reader::from_reader(styles_xml);
+    reader.config_mut().trim_text(false);
+    let mut buf = Vec::new();
+    let mut cur_id: Option<String> = None;
+    let mut cur_meta = StyleMeta::default();
+
+    let extract_val = |e: &BytesStart| -> Option<String> {
+        for attr in e.attributes().flatten() {
+            if attr.key.local_name().as_ref() == b"val" {
+                return Some(String::from_utf8_lossy(&attr.value).into_owned());
+            }
+        }
+        None
+    };
+    let extract_attr = |e: &BytesStart, key: &[u8]| -> Option<String> {
+        for attr in e.attributes().flatten() {
+            if attr.key.local_name().as_ref() == key {
+                return Some(String::from_utf8_lossy(&attr.value).into_owned());
+            }
+        }
+        None
+    };
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                if is_word_elem(&e.name(), b"style") {
+                    let is_para = extract_attr(&e, b"type")
+                        .map(|t| t == "paragraph")
+                        .unwrap_or(true);
+                    if is_para {
+                        cur_id = extract_attr(&e, b"styleId");
+                        cur_meta = StyleMeta::default();
+                    } else {
+                        cur_id = None;
+                    }
+                } else if cur_id.is_some() {
+                    if is_word_elem(&e.name(), b"name") {
+                        cur_meta.name = extract_val(&e);
+                    } else if is_word_elem(&e.name(), b"basedOn") {
+                        cur_meta.based_on = extract_val(&e);
+                    } else if is_word_elem(&e.name(), b"outlineLvl") {
+                        if let Some(lvl) = extract_val(&e).and_then(|v| v.parse::<u8>().ok()) {
+                            if lvl < 6 {
+                                cur_meta.outline_level = Some(lvl + 1);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                if cur_id.is_some() {
+                    if is_word_elem(&e.name(), b"name") {
+                        cur_meta.name = extract_val(&e);
+                    } else if is_word_elem(&e.name(), b"basedOn") {
+                        cur_meta.based_on = extract_val(&e);
+                    } else if is_word_elem(&e.name(), b"outlineLvl") {
+                        if let Some(lvl) = extract_val(&e).and_then(|v| v.parse::<u8>().ok()) {
+                            if lvl < 6 {
+                                cur_meta.outline_level = Some(lvl + 1);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Event::End(e)) => {
+                if is_word_elem(&e.name(), b"style") {
+                    if let Some(id) = cur_id.take() {
+                        if cur_meta.outline_level.is_none() {
+                            cur_meta.outline_level = cur_meta
+                                .name
+                                .as_deref()
+                                .and_then(infer_heading_level_from_label)
+                                .or_else(|| infer_heading_level_from_label(&id));
+                        }
+                        raw_styles.insert(id, std::mem::take(&mut cur_meta));
+                    }
+                }
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    let mut resolved = HashMap::new();
+    for id in raw_styles.keys() {
+        let mut cursor = Some(id.as_str());
+        for _ in 0..8 {
+            let Some(cid) = cursor else { break };
+            let Some(meta) = raw_styles.get(cid) else {
+                break;
+            };
+            if let Some(lvl) = meta.outline_level {
+                resolved.insert(id.clone(), lvl);
+                break;
+            }
+            cursor = meta.based_on.as_deref();
+        }
+    }
+    resolved
+}
+
 /// Parts whose text the safe-edit view cannot show; surfaced as warnings
 /// instead of silently pretending the document is only its body paragraphs.
 fn unsupported_part_warnings(entry_names: &[String]) -> Vec<String> {
@@ -111,6 +249,7 @@ struct ParaFrame {
     id: usize,
     text: String,
     style: Option<String>,
+    outline_level: Option<u8>,
     table: Option<(usize, usize, usize)>, // table_index, row, col
 }
 
@@ -120,10 +259,17 @@ struct TableFrame {
     col: usize,
 }
 
+fn parse_blocks_from_document_xml(xml_bytes: &[u8]) -> Result<ParsedBlocks, String> {
+    parse_blocks_from_document_xml_with_styles(xml_bytes, &HashMap::new())
+}
+
 /// Parse body paragraphs with a proper nesting stack (text boxes and nested
 /// tables contain <w:p> inside <w:p>); ids are assigned in start-tag order so
 /// the patcher below agrees on numbering. mc:Fallback duplicates are skipped.
-fn parse_blocks_from_document_xml(xml_bytes: &[u8]) -> Result<ParsedBlocks, String> {
+fn parse_blocks_from_document_xml_with_styles(
+    xml_bytes: &[u8],
+    style_outline: &HashMap<String, u8>,
+) -> Result<ParsedBlocks, String> {
     let mut reader = Reader::from_reader(xml_bytes);
     reader.config_mut().trim_text(false);
 
@@ -186,6 +332,7 @@ fn parse_blocks_from_document_xml(xml_bytes: &[u8]) -> Result<ParsedBlocks, Stri
                             id: next_id,
                             text: String::new(),
                             style: None,
+                            outline_level: None,
                             table,
                         });
                         next_id += 1;
@@ -196,6 +343,19 @@ fn parse_blocks_from_document_xml(xml_bytes: &[u8]) -> Result<ParsedBlocks, Stri
                                 if attr.key.local_name().as_ref() == b"val" {
                                     frame.style =
                                         Some(String::from_utf8_lossy(&attr.value).into_owned());
+                                }
+                            }
+                        }
+                    }
+                    b"outlineLvl" if is_word_elem(&e.name(), b"outlineLvl") => {
+                        if let Some(frame) = para_stack.last_mut() {
+                            for attr in e.attributes().flatten() {
+                                if attr.key.local_name().as_ref() == b"val" {
+                                    if let Ok(lvl) = String::from_utf8_lossy(&attr.value).parse::<u8>() {
+                                        if lvl < 6 {
+                                            frame.outline_level = Some(lvl + 1);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -231,6 +391,19 @@ fn parse_blocks_from_document_xml(xml_bytes: &[u8]) -> Result<ParsedBlocks, Stri
                             }
                         }
                     }
+                    b"outlineLvl" if is_word_elem(&e.name(), b"outlineLvl") => {
+                        if let Some(frame) = para_stack.last_mut() {
+                            for attr in e.attributes().flatten() {
+                                if attr.key.local_name().as_ref() == b"val" {
+                                    if let Ok(lvl) = String::from_utf8_lossy(&attr.value).parse::<u8>() {
+                                        if lvl < 6 {
+                                            frame.outline_level = Some(lvl + 1);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     b"tab" if is_word_elem(&e.name(), b"tab") => {
                         if let Some(frame) = para_stack.last_mut() {
                             frame.text.push('\t');
@@ -261,6 +434,7 @@ fn parse_blocks_from_document_xml(xml_bytes: &[u8]) -> Result<ParsedBlocks, Stri
                                 col_index: table.map(|t| t.2),
                                 text: String::new(),
                                 style_hint: None,
+                                outline_level: None,
                             });
                         } else {
                             truncated = true;
@@ -300,6 +474,20 @@ fn parse_blocks_from_document_xml(xml_bytes: &[u8]) -> Result<ParsedBlocks, Stri
                     b"p" if is_word_elem(&e.name(), b"p") => {
                         if let Some(frame) = para_stack.pop() {
                             if blocks.len() < MAX_BLOCKS {
+                                let resolved_outline = frame
+                                    .outline_level
+                                    .or_else(|| {
+                                        frame
+                                            .style
+                                            .as_deref()
+                                            .and_then(|s| style_outline.get(s).copied())
+                                    })
+                                    .or_else(|| {
+                                        frame
+                                            .style
+                                            .as_deref()
+                                            .and_then(infer_heading_level_from_label)
+                                    });
                                 blocks.push(DocxBlock {
                                     id: frame.id,
                                     kind: if frame.table.is_some() {
@@ -312,6 +500,7 @@ fn parse_blocks_from_document_xml(xml_bytes: &[u8]) -> Result<ParsedBlocks, Stri
                                     col_index: frame.table.map(|t| t.2),
                                     text: frame.text,
                                     style_hint: frame.style,
+                                    outline_level: resolved_outline,
                                 });
                             } else {
                                 truncated = true;
@@ -992,7 +1181,10 @@ MAX_PREVIEW_BYTES,
 None
 };
 let xml_bytes = read_document_xml(docx_path)?;
-let parsed = parse_blocks_from_document_xml(&xml_bytes)?;
+let style_outline = read_styles_xml_optional(docx_path)
+    .map(|b| parse_styles_outline_map(&b))
+    .unwrap_or_default();
+let parsed = parse_blocks_from_document_xml_with_styles(&xml_bytes, &style_outline)?;
 let mut warnings = unsupported_part_warnings(&names);
 warnings.extend(parsed.warnings);
 warnings.extend(extra_warnings);
@@ -1255,6 +1447,7 @@ row_index: None,
 col_index: None,
 text: text.chars().take(MAX_BLOCK_TEXT_CHARS).collect(),
 style_hint: None,
+outline_level: None,
 })
 .collect();
 
@@ -1953,5 +2146,39 @@ assert!(!text.contains("vbaProject"));
 assert!(!text.contains("evil.example"));
 assert!(text.contains("example.com"));
 assert!(!warnings.is_empty());
+}
+
+#[test]
+fn docx_outline_levels_resolve_styles_and_based_on() {
+    let styles_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:style w:type="paragraph" w:styleId="1">
+    <w:name w:val="heading 1"/>
+    <w:pPr><w:outlineLvl w:val="0"/></w:pPr>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="2">
+    <w:name w:val="heading 2"/>
+    <w:pPr><w:outlineLvl w:val="1"/></w:pPr>
+  </w:style>
+  <w:style w:type="paragraph" w:styleId="CustomH2">
+    <w:name w:val="Custom Subheading"/>
+    <w:basedOn w:val="2"/>
+  </w:style>
+</w:styles>"#;
+
+    let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+<w:body>
+  <w:p><w:pPr><w:pStyle w:val="1"/></w:pPr><w:r><w:t>第一章 总览</w:t></w:r></w:p>
+  <w:p><w:pPr><w:pStyle w:val="CustomH2"/></w:pPr><w:r><w:t>1.1 架构</w:t></w:r></w:p>
+  <w:p><w:pPr><w:outlineLvl w:val="2"/></w:pPr><w:r><w:t>1.1.1 细节</w:t></w:r></w:p>
+  <w:p><w:r><w:t>普通正文</w:t></w:r></w:p>
+</w:body>
+</w:document>"#;
+
+    let map = parse_styles_outline_map(styles_xml);
+    let parsed = parse_blocks_from_document_xml_with_styles(doc_xml.as_bytes(), &map).expect("parse");
+    let levels: Vec<Option<u8>> = parsed.blocks.iter().map(|b| b.outline_level).collect();
+    assert_eq!(levels, vec![Some(1), Some(2), Some(3), None]);
 }
 }

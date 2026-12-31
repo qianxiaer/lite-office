@@ -1,5 +1,33 @@
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CellBorderSide {
+    pub style: String, // "thin" | "medium" | "thick" | "dashed" | "dotted" | "double"
+    #[serde(default)]
+    pub color: Option<String>, // "#RRGGBB"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct CellBorders {
+    #[serde(default)]
+    pub top: Option<CellBorderSide>,
+    #[serde(default)]
+    pub right: Option<CellBorderSide>,
+    #[serde(default)]
+    pub bottom: Option<CellBorderSide>,
+    #[serde(default)]
+    pub left: Option<CellBorderSide>,
+}
+
+impl CellBorders {
+    pub fn is_empty(&self) -> bool {
+        self.top.is_none()
+            && self.right.is_none()
+            && self.bottom.is_none()
+            && self.left.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CellStyle {
     #[serde(default)]
@@ -9,11 +37,17 @@ pub struct CellStyle {
     #[serde(default)]
     pub align: Option<String>, // "left" | "center" | "right"
     #[serde(default)]
+    pub v_align: Option<String>, // "top" | "middle" | "bottom"
+    #[serde(default)]
+    pub wrap_text: bool,
+    #[serde(default)]
     pub font_size: Option<f64>,
     #[serde(default)]
     pub color: Option<String>, // "#RRGGBB"
     #[serde(default)]
     pub bg_color: Option<String>, // "#RRGGBB"
+    #[serde(default)]
+    pub borders: Option<CellBorders>,
 }
 
 impl CellStyle {
@@ -21,9 +55,12 @@ impl CellStyle {
         !self.bold
             && !self.italic
             && self.align.is_none()
+            && self.v_align.is_none()
+            && !self.wrap_text
             && self.font_size.is_none()
             && self.color.is_none()
             && self.bg_color.is_none()
+            && self.borders.as_ref().is_none_or(|b| b.is_empty())
     }
 }
 
@@ -36,6 +73,8 @@ pub struct CellEntry {
     pub formula: Option<String>,
     #[serde(default)]
     pub style: Option<CellStyle>,
+    #[serde(default)]
+    pub num_fmt: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +92,8 @@ pub struct SheetData {
     pub cols: usize,
     #[serde(default)]
     pub col_widths: Vec<f64>,
+    #[serde(default)]
+    pub row_heights: Vec<f64>,
     #[serde(default)]
     pub cells: Vec<CellEntry>,
     #[serde(default)]
@@ -144,6 +185,8 @@ pub struct DocxBlock {
     pub text: String,
     #[serde(default)]
     pub style_hint: Option<String>,
+    #[serde(default)]
+    pub outline_level: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

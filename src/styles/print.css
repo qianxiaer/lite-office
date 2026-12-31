@@ -19,6 +19,8 @@
   .excel-formula-bar,
   .excel-sheet-tabs,
   .word-subbar,
+  .word-nav-pane,
+  .inline-edit-overlay,
   .md-subbar,
   .ppt-subbar,
   .ppt-prop-bar,
@@ -142,6 +144,19 @@
 
   .docx-wrapper > section.docx.print-page-excluded {
     display: none !important;
+  }
+
+  .docx-editable-para,
+  .docx-para-modified,
+  .docx-para-flash,
+  .docx-para-editing {
+    outline: none !important;
+    border: none !important;
+    padding-left: 0 !important;
+    background: transparent !important;
+    box-shadow: none !important;
+    opacity: 1 !important;
+    animation: none !important;
   }
 
   /* Fallback word editor print */

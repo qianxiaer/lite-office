@@ -1,6 +1,7 @@
 use crate::commands::common::{powershell_path, run_blocking, run_with_timeout};
 use crate::models::{AssociationSummary, ExtensionAssociationStatus};
 use serde::Deserialize;
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
@@ -10,6 +11,20 @@ use std::os::windows::process::CommandExt;
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const PS_TIMEOUT: Duration = Duration::from_secs(30);
+
+const ICON_EXCEL_BYTES: &[u8] = include_bytes!("../../icons/icon-excel.ico");
+const ICON_CSV_BYTES: &[u8] = include_bytes!("../../icons/icon-csv.ico");
+const ICON_WORD_BYTES: &[u8] = include_bytes!("../../icons/icon-word.ico");
+const ICON_PPT_BYTES: &[u8] = include_bytes!("../../icons/icon-ppt.ico");
+const ICON_MD_BYTES: &[u8] = include_bytes!("../../icons/icon-md.ico");
+
+const FILE_ICON_SPECS: &[(&str, &[u8])] = &[
+    ("file-excel.ico", ICON_EXCEL_BYTES),
+    ("file-csv.ico", ICON_CSV_BYTES),
+    ("file-word.ico", ICON_WORD_BYTES),
+    ("file-ppt.ico", ICON_PPT_BYTES),
+    ("file-md.ico", ICON_MD_BYTES),
+];
 
 const SUPPORTED_EXTENSIONS: &[(&str, &str)] = &[
     (".xlsx", "Excel 工作簿"),
@@ -21,6 +36,51 @@ const SUPPORTED_EXTENSIONS: &[(&str, &str)] = &[
     (".ppt", "PowerPoint 97-2003 演示文稿"),
     (".md", "Markdown 文档"),
 ];
+
+fn icon_spec_for_ext(ext: &str) -> (&'static str, &'static [u8]) {
+    match ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "xlsx" | "xlsm" | "xls" => ("file-excel.ico", ICON_EXCEL_BYTES),
+        "csv" => ("file-csv.ico", ICON_CSV_BYTES),
+        "pptx" | "ppt" => ("file-ppt.ico", ICON_PPT_BYTES),
+        "md" => ("file-md.ico", ICON_MD_BYTES),
+        _ => ("file-word.ico", ICON_WORD_BYTES),
+    }
+}
+
+fn file_icons_dir() -> Result<PathBuf, String> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("APPDATA"))
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())))
+        .ok_or_else(|| "无法定位本地图标存放目录".to_string())?;
+    Ok(base.join("LiteOffice").join("icons"))
+}
+
+fn ensure_extracted_file_icons() -> Result<PathBuf, String> {
+    let dir = file_icons_dir()?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("创建文件图标缓存目录失败: {}", e))?;
+    for &(file_name, bytes) in FILE_ICON_SPECS {
+        let target = dir.join(file_name);
+        let unchanged = std::fs::read(&target)
+            .map(|existing| existing == bytes)
+            .unwrap_or(false);
+        if !unchanged {
+            std::fs::write(&target, bytes)
+                .map_err(|e| format!("写入文件图标 {} 失败: {}", file_name, e))?;
+        }
+    }
+    Ok(dir)
+}
+
+fn cleanup_extracted_file_icons_if_unused() {
+    if let Ok(dir) = file_icons_dir() {
+        for &(file_name, _) in FILE_ICON_SPECS {
+            let _ = std::fs::remove_file(dir.join(file_name));
+        }
+        let _ = std::fs::remove_dir(&dir);
+    }
+}
 
 fn prog_id_for_ext(ext: &str) -> String {
     format!("LiteOffice.{}", ext.trim_start_matches('.').to_ascii_lowercase())
@@ -224,14 +284,19 @@ fn register_file_associations_inner(
             return Err("无法获取当前 lite-office.exe 路径".to_string());
         }
         let chosen = choose_extensions(&extensions)?;
+        let icons_dir = ensure_extracted_file_icons()?;
         let exe_ps = exe_path.replace('\'', "''");
         let entries_ps: Vec<String> = chosen
             .iter()
             .map(|(ext, label)| {
+                let (ico_file, _) = icon_spec_for_ext(ext);
+                let ico_path = icons_dir.join(ico_file);
+                let ico_val = format!("\"{}\",0", ico_path.to_string_lossy()).replace('\'', "''");
                 format!(
-                    "@{{ ext = '{}'; label = '{}' }}",
+                    "@{{ ext = '{}'; label = '{}'; icon = '{}' }}",
                     ext,
-                    label.replace('\'', "''")
+                    label.replace('\'', "''"),
+                    ico_val
                 )
             })
             .collect();
@@ -241,7 +306,7 @@ fn register_file_associations_inner(
         let script = r#"
 $exe = '__EXE__'
 $cmd = '"' + $exe + '" "%1"'
-$icon = '"' + $exe + '",0'
+$fallbackIcon = '"' + $exe + '",0'
 $script:backup = @()
 function Backup-Value($path, $name) {
   $exists = $false; $value = $null
@@ -281,8 +346,9 @@ try {
     $ext = $item.ext
     $progId = 'LiteOffice.' + $ext.TrimStart('.')
     $clsPath = "HKCU:\Software\Classes\$progId"
+    $itemIcon = if ($item.icon) { $item.icon } else { $fallbackIcon }
     Set-Backed $clsPath '(default)' $item.label
-    Set-Backed "$clsPath\DefaultIcon" '(default)' $icon
+    Set-Backed "$clsPath\DefaultIcon" '(default)' $itemIcon
     Set-Backed "$clsPath\shell\open\command" '(default)' $cmd
     Set-Backed "HKCU:\Software\Classes\$ext\OpenWithProgids" $progId ''
     Set-Backed $faPath $ext $progId
@@ -486,6 +552,9 @@ try {
             })
         };
         let mut summary = get_association_status_inner()?;
+        if !summary.app_registered {
+            cleanup_extracted_file_icons_if_unused();
+        }
         summary.warnings = result.warnings;
         Ok(summary)
     }
@@ -594,5 +663,22 @@ mod tests {
                 "only a PowerShell timeout is acceptable, got: {e}"
             ),
         }
+    }
+
+    #[test]
+    fn icon_specs_cover_all_supported_extensions_and_valid_ico_headers() {
+        let mut unique_names = std::collections::HashSet::new();
+        for &(ext, _) in SUPPORTED_EXTENSIONS {
+            let (name, bytes) = icon_spec_for_ext(ext);
+            assert!(name.starts_with("file-") && name.ends_with(".ico"));
+            assert!(bytes.len() > 64, "icon for {} unexpectedly small", ext);
+            assert_eq!(&bytes[0..4], &[0x00, 0x00, 0x01, 0x00], "invalid ICO magic for {}", ext);
+            unique_names.insert(name);
+        }
+        assert_eq!(unique_names.len(), 5, "expected 5 distinct document icon categories");
+        assert_ne!(ICON_EXCEL_BYTES, ICON_WORD_BYTES);
+        assert_ne!(ICON_EXCEL_BYTES, ICON_CSV_BYTES);
+        assert_ne!(ICON_WORD_BYTES, ICON_PPT_BYTES);
+        assert_ne!(ICON_PPT_BYTES, ICON_MD_BYTES);
     }
 }
