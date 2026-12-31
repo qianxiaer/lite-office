@@ -11,6 +11,7 @@ const props = defineProps<{
   docTitle?: string;
   printers: PrinterInfo[];
   loadingPrinters: boolean;
+  printing?: boolean;
   rangeText?: string;
   previewPayload: PrintPreviewPayload | null;
   modelValue: PrintConfig;
@@ -21,6 +22,7 @@ const emit = defineEmits<{
   (e: "update:modelValue", value: PrintConfig): void;
   (e: "refresh-printers"): void;
   (e: "confirm-print"): void;
+  (e: "confirm-system-print"): void;
   (e: "excel-scale-resolved", scale: number): void;
   (e: "total-pages", total: number): void;
 }>();
@@ -63,6 +65,29 @@ const parsedRange = computed(() =>
     previewTotalPages.value
   )
 );
+
+const selectedPrinter = computed(() => {
+  const name = (localCfg.value.printerName || "").trim();
+  if (name) {
+    const exact = props.printers.find((p) => p.name === name);
+    if (exact) return exact;
+  }
+  return props.printers.find((p) => p.is_default) || props.printers[0] || null;
+});
+
+const isPdfPrinter = computed(() => {
+  const sp = selectedPrinter.value;
+  if (!sp) return false;
+  const n = sp.name.toLowerCase();
+  const port = (sp.port_name || "").toUpperCase();
+  return n.includes("print to pdf") || port === "PORTPROMPT:" || port === "FILE:";
+});
+
+function setCopies(raw: string | number) {
+  const num = typeof raw === "number" ? raw : Number.parseInt(raw, 10);
+  if (!Number.isFinite(num)) return;
+  update("copies", Math.min(99, Math.max(1, Math.round(num))));
+}
 
 const isFlowEstimated = computed(() => {
   const p = props.previewPayload;
@@ -126,7 +151,7 @@ function stepExcelScalePercent(delta: number) {
 }
 
 function onModalKeydown(e: KeyboardEvent) {
-  if (e.key === "Escape" && props.open) emit("close");
+  if (e.key === "Escape" && props.open && !props.printing) emit("close");
 }
 watch(
   () => props.open,
@@ -138,9 +163,15 @@ watch(
 onBeforeUnmount(() => window.removeEventListener("keydown", onModalKeydown));
 
 function handlePrint() {
-  if (!parsedRange.value.valid) return;
+  if (!parsedRange.value.valid || props.printing) return;
   emit("update:modelValue", localCfg.value);
   emit("confirm-print");
+}
+
+function handleSystemPrint() {
+  if (!parsedRange.value.valid || props.printing) return;
+  emit("update:modelValue", localCfg.value);
+  emit("confirm-system-print");
 }
 </script>
 
@@ -191,12 +222,16 @@ function handlePrint() {
                 v-for="p in printers"
                 :key="p.name"
                 class="printer-item"
-                :class="{ default: p.is_default }"
+                :class="{ selected: selectedPrinter?.name === p.name }"
+                role="button"
+                tabindex="0"
+                @click="update('printerName', p.name)"
+                @keydown.enter.prevent="update('printerName', p.name)"
               >
                 <div class="printer-info">
                   <div class="printer-name">
                     <span>{{ p.name }}</span>
-                    <span v-if="p.is_default" class="default-tag">默认</span>
+                    <span v-if="p.is_default" class="default-tag">系统默认</span>
                   </div>
                   <div class="printer-meta">
                     <span
@@ -207,7 +242,7 @@ function handlePrint() {
                     <span v-if="p.port_name">· {{ p.port_name }}</span>
                   </div>
                 </div>
-                <CheckCircle2 v-if="p.is_default" :size="16" class="check-icon" />
+                <CheckCircle2 v-if="selectedPrinter?.name === p.name" :size="16" class="check-icon" />
               </li>
             </ul>
             <p v-if="rangeText" class="hint-text">{{ rangeText }}</p>
@@ -261,6 +296,66 @@ function handlePrint() {
                 <option value="normal">标准 (14 mm)</option>
                 <option value="narrow">窄边距 (6 mm)</option>
                 <option value="wide">宽边距 (22 mm)</option>
+              </select>
+            </div>
+
+            <div class="print-job-grid">
+              <div class="field">
+                <label for="print-copies-input">打印份数</label>
+                <div class="copies-wrap">
+                  <button
+                    type="button"
+                    class="btn btn-outline btn-xs scale-step-btn"
+                    title="减少份数"
+                    :disabled="(localCfg.copies ?? 1) <= 1"
+                    @click="setCopies((localCfg.copies ?? 1) - 1)"
+                  >
+                    -
+                  </button>
+                  <input
+                    id="print-copies-input"
+                    type="number"
+                    min="1"
+                    max="99"
+                    :value="localCfg.copies ?? 1"
+                    @change="setCopies(($event.target as HTMLInputElement).value)"
+                  />
+                  <button
+                    type="button"
+                    class="btn btn-outline btn-xs scale-step-btn"
+                    title="增加份数"
+                    :disabled="(localCfg.copies ?? 1) >= 99"
+                    @click="setCopies((localCfg.copies ?? 1) + 1)"
+                  >
+                    +
+                  </button>
+                </div>
+              </div>
+              <div class="field">
+                <label for="print-color-select">色彩模式</label>
+                <select
+                  id="print-color-select"
+                  :value="localCfg.colorMode || 'default'"
+                  @change="update('colorMode', ($event.target as HTMLSelectElement).value as PrintConfig['colorMode'])"
+                >
+                  <option value="default">打印机默认</option>
+                  <option value="color">彩色</option>
+                  <option value="grayscale">黑白灰度</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="field">
+              <label for="print-duplex-select">双面打印</label>
+              <select
+                id="print-duplex-select"
+                :value="localCfg.duplex || 'default'"
+                @change="update('duplex', ($event.target as HTMLSelectElement).value as PrintConfig['duplex'])"
+              >
+                <option value="default">打印机默认</option>
+                <option value="one_sided">单面打印</option>
+                <option value="long_edge">双面打印（沿长边翻转）</option>
+                <option value="short_edge">双面打印（沿短边翻转）</option>
               </select>
             </div>
           </section>
@@ -429,14 +524,22 @@ function handlePrint() {
       <div class="modal-foot">
         <span class="foot-summary">{{ summaryText }}</span>
         <div class="foot-actions">
-          <button class="btn btn-outline" @click="emit('close')">取消</button>
+          <button class="btn btn-outline" :disabled="printing" @click="emit('close')">取消</button>
+          <button
+            class="btn btn-outline"
+            :disabled="!parsedRange.valid || printing"
+            title="唤起 Windows 系统打印对话窗以使用驱动高级属性"
+            @click="handleSystemPrint"
+          >
+            系统打印窗口
+          </button>
           <button
             class="btn btn-primary"
-            :disabled="!parsedRange.valid"
+            :disabled="!parsedRange.valid || printing"
             @click="handlePrint"
           >
             <Printer :size="15" />
-            打开系统打印窗口
+            <span>{{ printing ? "正在发送..." : isPdfPrinter ? "导出为 PDF" : "立即打印" }}</span>
           </button>
         </div>
       </div>
@@ -548,14 +651,44 @@ function handlePrint() {
   justify-content: space-between;
   padding: 8px 10px;
   background: var(--bg-surface);
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.printer-item:hover {
+  background: var(--bg-subtle);
 }
 
 .printer-item + .printer-item {
   border-top: 1px solid var(--border);
 }
 
-.printer-item.default {
+.printer-item.selected {
   background: var(--accent-primary-soft);
+}
+
+.print-job-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.copies-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.copies-wrap input {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+  font-size: 12.5px;
+  text-align: center;
 }
 
 .printer-name {

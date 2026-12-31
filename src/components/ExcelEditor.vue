@@ -67,7 +67,8 @@ const selectedRow = ref(0);
 const selectedCol = ref(0);
 const selEndRow = ref(0);
 const selEndCol = ref(0);
-const isSelecting = ref(false);
+const workspaceEl = ref<HTMLElement | null>(null);
+const dragSelectMode = ref<"none" | "cell" | "row" | "col">("none");
 const showGridlines = ref(true);
 const showPrintArea = ref(Boolean(props.data.sheets[0]?.print_area));
 const borderMenuOpen = ref(false);
@@ -984,6 +985,18 @@ function selectCell(r: number, c: number, extendSelection = false) {
   }
 }
 
+function focusGrid() {
+  const active = document.activeElement;
+  if (
+    active instanceof HTMLInputElement ||
+    active instanceof HTMLTextAreaElement ||
+    active instanceof HTMLSelectElement
+  ) {
+    active.blur();
+  }
+  workspaceEl.value?.focus({ preventScroll: true });
+}
+
 function onCellMouseDown(r: number, c: number, e: MouseEvent) {
   if (e.button !== 0) return;
   if (
@@ -999,19 +1012,30 @@ function onCellMouseDown(r: number, c: number, e: MouseEvent) {
     selectCell(r, c, true);
   } else {
     selectCell(r, c, false);
-    isSelecting.value = true;
+    dragSelectMode.value = "cell";
   }
+  focusGrid();
 }
 
 function onCellMouseEnter(r: number, c: number) {
-  if (!isSelecting.value) return;
+  if (dragSelectMode.value === "none") return;
+  if (dragSelectMode.value === "row") {
+    selEndRow.value = r;
+    selEndCol.value = activeSheet.value.cols - 1;
+    return;
+  }
+  if (dragSelectMode.value === "col") {
+    selEndCol.value = c;
+    selEndRow.value = activeSheet.value.rows - 1;
+    return;
+  }
   const root = mergeRootFor(r, c);
   selEndRow.value = root.row;
   selEndCol.value = root.col;
 }
 
 function stopDragSelect() {
-  isSelecting.value = false;
+  dragSelectMode.value = "none";
 }
 
 function onFormulaBarEnter() {
@@ -1915,6 +1939,20 @@ function findNext() {
 }
 
 function onGridKeydown(e: KeyboardEvent) {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") {
+    if (
+      !editingCell.value &&
+      !(
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLSelectElement
+      )
+    ) {
+      e.preventDefault();
+      selectAllCells();
+    }
+    return;
+  }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
     e.preventDefault();
     searchOpen.value = true;
@@ -2245,7 +2283,15 @@ function onRowHeaderMouseDown(r: number, e: MouseEvent) {
     selectedCol.value = 0;
     selEndRow.value = r;
     selEndCol.value = sheet.cols - 1;
+    dragSelectMode.value = "row";
   }
+  focusGrid();
+}
+
+function onRowHeaderMouseEnter(r: number) {
+  if (dragSelectMode.value !== "row") return;
+  selEndRow.value = r;
+  selEndCol.value = activeSheet.value.cols - 1;
 }
 
 function onColHeaderMouseDown(c: number, e: MouseEvent) {
@@ -2261,7 +2307,15 @@ function onColHeaderMouseDown(c: number, e: MouseEvent) {
     selectedCol.value = c;
     selEndRow.value = sheet.rows - 1;
     selEndCol.value = c;
+    dragSelectMode.value = "col";
   }
+  focusGrid();
+}
+
+function onColHeaderMouseEnter(c: number) {
+  if (dragSelectMode.value !== "col") return;
+  selEndCol.value = c;
+  selEndRow.value = activeSheet.value.rows - 1;
 }
 
 function selectAllCells() {
@@ -2271,6 +2325,8 @@ function selectAllCells() {
   selectedCol.value = 0;
   selEndRow.value = sheet.rows - 1;
   selEndCol.value = sheet.cols - 1;
+  window.getSelection()?.removeAllRanges();
+  focusGrid();
 }
 
 // Selection content / format / merge helpers
@@ -3286,7 +3342,7 @@ function getSheetPageSetup(): SheetPageSetup | null {
   return activeSheet.value.page_setup ?? null;
 }
 
-defineExpose({ finishPendingEdit, getPrintInfo, getPrintPreviewData, getSheetPageSetup });
+defineExpose({ finishPendingEdit, getPrintInfo, getPrintPreviewData, getSheetPageSetup, selectAllCells });
 
 const printRepeatRowIndices = computed(() => {
   const ptRows = activeSheet.value.page_setup?.print_title_rows;
@@ -3450,7 +3506,14 @@ function cellInlineStyle(r: number, c: number, forPrint = false, printScale?: nu
 </script>
 
 <template>
-  <div class="excel-workspace" tabindex="0" role="grid" aria-label="电子表格编辑区" @keydown="onGridKeydown">
+  <div
+    ref="workspaceEl"
+    class="excel-workspace"
+    tabindex="0"
+    role="grid"
+    aria-label="电子表格编辑区"
+    @keydown="onGridKeydown"
+  >
     <div v-if="data.notice" class="notice-banner no-print">
       <Info :size="14" />
       <span>{{ data.notice }}</span>
@@ -3692,6 +3755,7 @@ function cellInlineStyle(r: number, c: number, forPrint = false, printScale?: nu
               :class="{ selected: c >= selectionRect.c0 && c <= selectionRect.c1 }"
               :style="{ width: `${getColWidth(c)}px` }"
               @mousedown="onColHeaderMouseDown(c, $event)"
+              @mouseenter="onColHeaderMouseEnter(c)"
               @contextmenu="onColHeaderContextMenu(c, $event)"
             >
               <span>{{ colLabel(c) }}</span>
@@ -3712,6 +3776,7 @@ function cellInlineStyle(r: number, c: number, forPrint = false, printScale?: nu
               class="row-header"
               :class="{ selected: r >= selectionRect.r0 && r <= selectionRect.r1 }"
               @mousedown="onRowHeaderMouseDown(r, $event)"
+              @mouseenter="onRowHeaderMouseEnter(r)"
               @contextmenu="onRowHeaderContextMenu(r, $event)"
             >
               <span>{{ r + 1 }}</span>
@@ -4111,6 +4176,12 @@ function cellInlineStyle(r: number, c: number, forPrint = false, printScale?: nu
   display: flex;
   flex-direction: column;
   outline: none;
+  user-select: none;
+}
+
+.excel-workspace input,
+.excel-workspace textarea {
+  user-select: text;
 }
 
 .excel-toolbar {

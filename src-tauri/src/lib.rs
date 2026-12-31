@@ -80,6 +80,7 @@ pub fn run() {
             commands::markdown::open_markdown,
             commands::markdown::save_markdown,
             commands::printer::list_printers,
+            commands::printer::print_current_webview,
             commands::assoc::get_association_status,
             commands::assoc::register_file_associations,
             commands::assoc::unregister_file_associations,

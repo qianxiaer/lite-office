@@ -340,6 +340,41 @@ pub struct PrinterInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectPrintRequest {
+    #[serde(default)]
+    pub printer_name: Option<String>,
+    #[serde(default)]
+    pub pdf_output_path: Option<String>,
+    #[serde(default)]
+    pub paper_size: Option<String>,
+    #[serde(default)]
+    pub orientation: Option<String>,
+    #[serde(default)]
+    pub margin_top_mm: Option<f64>,
+    #[serde(default)]
+    pub margin_right_mm: Option<f64>,
+    #[serde(default)]
+    pub margin_bottom_mm: Option<f64>,
+    #[serde(default)]
+    pub margin_left_mm: Option<f64>,
+    #[serde(default)]
+    pub copies: Option<u32>,
+    #[serde(default)]
+    pub page_ranges: Option<String>,
+    #[serde(default)]
+    pub color_mode: Option<String>,
+    #[serde(default)]
+    pub duplex: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectPrintResult {
+    pub mode: String,
+    pub target: String,
+    pub copies: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtensionAssociationStatus {
     pub ext: String,
     pub label: String,

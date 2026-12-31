@@ -2270,6 +2270,8 @@ dependencies = [
  "tauri-plugin-dialog",
  "umya-spreadsheet",
  "url",
+ "webview2-com",
+ "windows-core",
  "zip 2.6.1",
 ]
 

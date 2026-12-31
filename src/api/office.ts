@@ -322,6 +322,31 @@ export interface PrintConfig {
   pageRange?: string;
   pptIncludeNotes?: boolean;
   ignorePrintArea?: boolean;
+  printerName?: string;
+  copies?: number;
+  colorMode?: "default" | "color" | "grayscale";
+  duplex?: "default" | "one_sided" | "long_edge" | "short_edge";
+}
+
+export interface DirectPrintRequest {
+  printer_name?: string | null;
+  pdf_output_path?: string | null;
+  paper_size?: string | null;
+  orientation?: string | null;
+  margin_top_mm?: number | null;
+  margin_right_mm?: number | null;
+  margin_bottom_mm?: number | null;
+  margin_left_mm?: number | null;
+  copies?: number | null;
+  page_ranges?: string | null;
+  color_mode?: string | null;
+  duplex?: string | null;
+}
+
+export interface DirectPrintResult {
+  mode: "printer" | "pdf";
+  target: string;
+  copies: number;
 }
 
 export const isTauriRuntime = (): boolean => {
@@ -378,7 +403,7 @@ export async function pickOpenFile(): Promise<string | null> {
 
 export async function pickSaveFile(
   defaultName: string,
-  kind: "xlsx" | "csv" | "docx" | "md" | "pptx"
+  kind: "xlsx" | "csv" | "docx" | "md" | "pptx" | "pdf"
 ): Promise<string | null> {
   if (!isTauriRuntime()) return null;
   const { save } = await import("@tauri-apps/plugin-dialog");
@@ -389,7 +414,9 @@ export async function pickSaveFile(
         ? [{ name: "PowerPoint 演示文稿 (*.pptx)", extensions: ["pptx"] }]
         : kind === "md"
           ? [{ name: "Markdown 文档 (*.md)", extensions: ["md"] }]
-          : kind === "csv"
+          : kind === "pdf"
+            ? [{ name: "PDF 文档 (*.pdf)", extensions: ["pdf"] }]
+            : kind === "csv"
             ? [
                 { name: "CSV 表格 (*.csv)", extensions: ["csv"] },
                 { name: "Excel 工作簿 (*.xlsx)", extensions: ["xlsx"] },
@@ -514,6 +541,12 @@ export async function listPrinters(): Promise<PrinterInfo[]> {
     ];
   }
   return callInvoke<PrinterInfo[]>("list_printers");
+}
+
+export async function printCurrentWebview(
+  req: DirectPrintRequest
+): Promise<DirectPrintResult> {
+  return callInvoke<DirectPrintResult>("print_current_webview", { req });
 }
 
 export async function listSystemFonts(): Promise<SystemFontItem[]> {

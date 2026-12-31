@@ -59,6 +59,7 @@ import {
   getAppVersion,
   getAssociationStatus,
   getLaunchFiles,
+  isTauriRuntime,
   listPrinters,
   onWindowResized,
   openDefaultAppsSettings,
@@ -69,6 +70,7 @@ import {
   patchDocxBlocks,
   pickOpenFile,
   pickSaveFile,
+  printCurrentWebview,
   registerFileAssociations,
   saveMarkdown,
   savePptx,
@@ -174,10 +176,15 @@ const printConfig = ref<PrintConfig>({
   pageRange: "",
   pptIncludeNotes: false,
   ignorePrintArea: false,
+  printerName: "",
+  copies: 1,
+  colorMode: "default",
+  duplex: "default",
 });
 const printPreviewPayload = ref<PrintPreviewPayload | null>(null);
 const printPreviewTotalPages = ref(1);
 const resolvedExcelPrintScale = ref<number | undefined>(undefined);
+const directPrinting = ref(false);
 
 interface ToastItem {
   id: number;
@@ -333,6 +340,13 @@ async function refreshPrinters(showError = false) {
   loadingPrinters.value = true;
   try {
     printers.value = await listPrinters();
+    const cur = (printConfig.value.printerName || "").trim();
+    if (!cur || !printers.value.some((p) => p.name === cur)) {
+      const def = printers.value.find((p) => p.is_default) || printers.value[0];
+      if (def) {
+        printConfig.value = { ...printConfig.value, printerName: def.name };
+      }
+    }
   } catch (err) {
     printers.value = [];
     if (showError) {
@@ -1171,6 +1185,9 @@ async function openPrintModal() {
   }
   resolvedExcelPrintScale.value = undefined;
   printPreviewTotalPages.value = 1;
+  if (!printConfig.value.printerName && defaultPrinter.value) {
+    printConfig.value = { ...printConfig.value, printerName: defaultPrinter.value.name };
+  }
   if (tab.kind === "excel") {
     const ps = excelRefs.get(tab.id)?.getSheetPageSetup() ?? null;
     const hasMargins = Boolean(
@@ -1307,6 +1324,20 @@ const printRangeText = computed(() => {
     : "打印内容：文档预览的全部页面。";
 });
 
+function resolvePrintMarginsMm(): {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
+} {
+  const cfg = printConfig.value;
+  if (cfg.margin === "sheet" && cfg.sheetMarginsMm) {
+    return cfg.sheetMarginsMm;
+  }
+  const mm = cfg.margin === "narrow" ? 6 : cfg.margin === "wide" ? 22 : 14;
+  return { top: mm, right: mm, bottom: mm, left: mm };
+}
+
 function applyDynamicPrintStyle() {
   let styleEl = document.getElementById("dynamic-print-style") as HTMLStyleElement | null;
   if (!styleEl) {
@@ -1314,37 +1345,31 @@ function applyDynamicPrintStyle() {
     styleEl.id = "dynamic-print-style";
     document.head.appendChild(styleEl);
   }
-  const marginMap = {
-    normal: "14mm",
-    narrow: "6mm",
-    wide: "22mm",
-  };
   const cfg = printConfig.value;
-  const m =
-    cfg.margin === "sheet" && cfg.sheetMarginsMm
-      ? `${cfg.sheetMarginsMm.top}mm ${cfg.sheetMarginsMm.right}mm ${cfg.sheetMarginsMm.bottom}mm ${cfg.sheetMarginsMm.left}mm`
-      : marginMap[cfg.margin === "sheet" ? "normal" : cfg.margin];
+  const mm = resolvePrintMarginsMm();
+  const m = `${mm.top}mm ${mm.right}mm ${mm.bottom}mm ${mm.left}mm`;
   const pageFooterCss = cfg.showPageNumbers
     ? `@bottom-center { content: "第 " counter(page) " 页 / 共 " counter(pages) " 页"; font-size: 9pt; color: #475569; }`
     : "";
   styleEl.textContent = `@media print { @page { size: ${cfg.paperSize} ${cfg.orientation}; margin: ${m}; ${pageFooterCss} } }`;
 }
 
-async function executePrint() {
-  const tab = activeTab.value;
-  if (!tab) return;
+async function prepareTabPrintSurface(tab: OfficeTab): Promise<{
+  ok: boolean;
+  domAlreadyFiltered: boolean;
+}> {
   if (tab.kind === "excel") {
     excelRefs.get(tab.id)?.finishPendingEdit();
     const info = excelRefs.get(tab.id)?.getPrintInfo(Boolean(printConfig.value.ignorePrintArea));
     if (info && info.cells > 60000) {
       const ok = window.confirm(
-        `打印范围较大（约 ${info.rows} 行 × ${info.cols} 列），生成打印预览可能较慢且页数很多。确定继续吗？`
+        `打印范围较大（约 ${info.rows} 行 × ${info.cols} 列），生成打印内容可能较慢且页数很多。确定继续吗？`
       );
-      if (!ok) return;
+      if (!ok) return { ok: false, domAlreadyFiltered: false };
     }
   }
-  printModalOpen.value = false;
   applyDynamicPrintStyle();
+  let domAlreadyFiltered = false;
   if (tab.kind === "word") {
     await wordRefs.get(tab.id)?.prepareForPrint();
     const sectionCount =
@@ -1354,15 +1379,24 @@ async function executePrint() {
     const canFilterBySection =
       sectionCount > 1 && sectionCount === printPreviewTotalPages.value;
     const parsed = parsePageRange(printConfig.value.pageRange, sectionCount);
-    wordRefs
-      .get(tab.id)
-      ?.applyPrintPageFilter(canFilterBySection && parsed.valid ? parsed.pages : null);
+    const applyFilter = canFilterBySection && parsed.valid ? parsed.pages : null;
+    wordRefs.get(tab.id)?.applyPrintPageFilter(applyFilter);
+    domAlreadyFiltered = Boolean(applyFilter);
   } else if (tab.kind === "markdown") {
     markdownRefs.get(tab.id)?.flushPreviewForPrint();
   } else if (tab.kind === "ppt") {
     pptRefs.get(tab.id)?.prepareForPrint();
+    domAlreadyFiltered = Boolean((printConfig.value.pageRange || "").trim());
   }
-  // Mount the print table only now, wait for it to render, then print.
+  return { ok: true, domAlreadyFiltered };
+}
+
+async function executeSystemPrint() {
+  const tab = activeTab.value;
+  if (!tab) return;
+  const prep = await prepareTabPrintSurface(tab);
+  if (!prep.ok) return;
+  printModalOpen.value = false;
   printArmedTabId.value = tab.id;
   await nextTick();
   await new Promise((resolve) => requestAnimationFrame(() => resolve(null)));
@@ -1374,10 +1408,76 @@ async function executePrint() {
     window.removeEventListener("afterprint", disarm);
   };
   window.addEventListener("afterprint", disarm);
-  // Generous fallback only: disarming while the system print preview is
-  // still open would blank it. afterprint is the normal path.
   setTimeout(disarm, 10 * 60 * 1000);
   window.print();
+}
+
+async function executeDirectPrint() {
+  const tab = activeTab.value;
+  if (!tab || directPrinting.value) return;
+  if (!isTauriRuntime()) {
+    await executeSystemPrint();
+    return;
+  }
+
+  const chosenName =
+    (printConfig.value.printerName || "").trim() || defaultPrinter.value?.name || "";
+  const chosenObj =
+    printers.value.find((p) => p.name === chosenName) || defaultPrinter.value || null;
+  const isPdf = Boolean(
+    chosenObj &&
+      (chosenObj.name.toLowerCase().includes("print to pdf") ||
+        (chosenObj.port_name || "").toUpperCase() === "PORTPROMPT:" ||
+        (chosenObj.port_name || "").toUpperCase() === "FILE:")
+  );
+
+  let pdfOutputPath: string | null = null;
+  if (isPdf) {
+    const base = tab.title.replace(/\.[^.]+$/, "") || "文档";
+    pdfOutputPath = await pickSaveFile(`${base}.pdf`, "pdf");
+    if (!pdfOutputPath) return;
+  }
+
+  const prep = await prepareTabPrintSurface(tab);
+  if (!prep.ok) return;
+
+  directPrinting.value = true;
+  printArmedTabId.value = tab.id;
+  try {
+    await nextTick();
+    await new Promise((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve(null)))
+    );
+    const mm = resolvePrintMarginsMm();
+    const res = await printCurrentWebview({
+      printer_name: chosenName || null,
+      pdf_output_path: pdfOutputPath,
+      paper_size: printConfig.value.paperSize,
+      orientation: printConfig.value.orientation,
+      margin_top_mm: mm.top,
+      margin_right_mm: mm.right,
+      margin_bottom_mm: mm.bottom,
+      margin_left_mm: mm.left,
+      copies: printConfig.value.copies ?? 1,
+      page_ranges: prep.domAlreadyFiltered ? null : printConfig.value.pageRange || null,
+      color_mode: printConfig.value.colorMode || "default",
+      duplex: printConfig.value.duplex || "default",
+    });
+    printModalOpen.value = false;
+    if (res.mode === "pdf") {
+      toast(`已导出 PDF：${res.target}`, "success");
+    } else {
+      toast(`已发送至 ${res.target}（${res.copies} 份）`, "success");
+    }
+  } catch (err) {
+    toast(errText(err), "error");
+  } finally {
+    directPrinting.value = false;
+    printArmedTabId.value = null;
+    if (tab.kind === "word") {
+      wordRefs.get(tab.id)?.applyPrintPageFilter(null);
+    }
+  }
 }
 
 function onGlobalKeydown(e: KeyboardEvent) {
@@ -1397,6 +1497,22 @@ function onGlobalKeydown(e: KeyboardEvent) {
   if (e.key === "F5" && activeTab.value?.kind === "ppt") {
     e.preventDefault();
     pptRefs.get(activeTab.value.id)?.startSlideshow(e.shiftKey);
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a" && activeTab.value?.kind === "excel") {
+    const t = e.target as HTMLElement | null;
+    if (
+      !(
+        t instanceof HTMLInputElement ||
+        t instanceof HTMLTextAreaElement ||
+        t instanceof HTMLSelectElement ||
+        t?.isContentEditable
+      )
+    ) {
+      e.preventDefault();
+      window.getSelection()?.removeAllRanges();
+      excelRefs.get(activeTab.value.id)?.selectAllCells();
+    }
     return;
   }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "o") {
@@ -1983,12 +2099,14 @@ onBeforeUnmount(() => {
       :doc-title="activeTab?.title"
       :printers="printers"
       :loading-printers="loadingPrinters"
+      :printing="directPrinting"
       :range-text="printRangeText"
       :preview-payload="printPreviewPayload"
       v-model="printConfig"
       @close="printModalOpen = false"
       @refresh-printers="refreshPrinters(true)"
-      @confirm-print="executePrint"
+      @confirm-print="executeDirectPrint"
+      @confirm-system-print="executeSystemPrint"
       @excel-scale-resolved="resolvedExcelPrintScale = $event"
       @total-pages="printPreviewTotalPages = $event"
     />
